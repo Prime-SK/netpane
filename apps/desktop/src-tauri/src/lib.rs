@@ -11,7 +11,7 @@ use netpane_core_model::{
     AlertEvent, AskDecision, CaptureMode, DaemonStatus, ExportFormat, FirewallAction, FirewallMode,
     FirewallSnapshot, GraphSnapshot, IpcRequest, IpcResponse, LanDevice, NetworkRecord,
     NetworkScope, PendingConnection, ProtocolKind, QuotaStatus, TimeRange, TrafficDirection,
-    UsageQuota, UsageSummary,
+    UsageQuota, UsageSummary, VirusTotalReport,
 };
 use netpane_daemon::{default_db_path, ipc::try_pipe_request, NetpaneEngine};
 use tauri::{
@@ -387,6 +387,37 @@ async fn set_incognito(state: State<'_, DesktopState>, enabled: bool) -> Result<
 }
 
 #[tauri::command]
+async fn set_threat_guard_enabled(
+    state: State<'_, DesktopState>,
+    enabled: bool,
+) -> Result<(), String> {
+    match state
+        .dispatch(IpcRequest::SetThreatGuardEnabled { enabled })
+        .await?
+    {
+        IpcResponse::Ack => Ok(()),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected response for SetThreatGuardEnabled".to_string()),
+    }
+}
+
+#[tauri::command]
+async fn check_virustotal(
+    state: State<'_, DesktopState>,
+    app_id: i64,
+    api_key: String,
+) -> Result<VirusTotalReport, String> {
+    match state
+        .dispatch(IpcRequest::CheckVirusTotal { app_id, api_key })
+        .await?
+    {
+        IpcResponse::VirusTotal(report) => Ok(report),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected response for CheckVirusTotal".to_string()),
+    }
+}
+
+#[tauri::command]
 async fn export_usage(
     state: State<'_, DesktopState>,
     start_ts: i64,
@@ -628,6 +659,8 @@ pub fn run() {
             get_quota_status,
             save_quota,
             set_incognito,
+            set_threat_guard_enabled,
+            check_virustotal,
             export_usage,
             list_lan_devices,
             scan_lan_now,

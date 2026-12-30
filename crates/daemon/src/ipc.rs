@@ -94,7 +94,7 @@ pub async fn try_pipe_request(req: &IpcRequest) -> Option<IpcResponse> {
     let len_bytes = (payload.len() as u32).to_le_bytes();
 
     let timeout = match req {
-        IpcRequest::ScanLanNow => Duration::from_secs(15),
+        IpcRequest::ScanLanNow | IpcRequest::CheckVirusTotal { .. } => Duration::from_secs(15),
         _ => Duration::from_millis(1200),
     };
 

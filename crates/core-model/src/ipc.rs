@@ -72,6 +72,18 @@ pub struct PendingConnection {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VirusTotalReport {
+    pub sha256: String,
+    pub found: bool,
+    pub malicious: u32,
+    pub suspicious: u32,
+    pub harmless: u32,
+    pub undetected: u32,
+    pub permalink: String,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum IpcRequest {
     Ping,
@@ -148,6 +160,13 @@ pub enum IpcRequest {
     SetIncognito {
         enabled: bool,
     },
+    SetThreatGuardEnabled {
+        enabled: bool,
+    },
+    CheckVirusTotal {
+        app_id: i64,
+        api_key: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -166,6 +185,7 @@ pub enum IpcResponse {
     Alerts(Vec<AlertEvent>),
     Quota(QuotaStatus),
     LanDevices(Vec<LanDevice>),
+    VirusTotal(VirusTotalReport),
     Ack,
     Error {
         message: String,

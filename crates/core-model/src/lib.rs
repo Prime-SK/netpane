@@ -13,7 +13,7 @@ pub use firewall::{
 };
 pub use ipc::{
     AskDecision, CaptureMode, DaemonEvent, DaemonStatus, ExportFormat, IpcRequest, IpcResponse,
-    PendingConnection,
+    PendingConnection, VirusTotalReport,
 };
 pub use protocol::{classify_port, is_lan_ip, ProtocolKind};
 pub use traffic::{

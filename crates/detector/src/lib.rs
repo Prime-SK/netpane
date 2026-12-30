@@ -1,9 +1,9 @@
-//! Local security & anomaly alert engine (zero cloud dependencies).
+//! Local security & anomaly alert detectors (100% on-device, zero telemetry).
 
 use std::collections::HashSet;
 
 use chrono::Utc;
-use netpane_core_model::{AlertEvent, AlertKind, AlertSeverity};
+use netpane_core_model::{AlertEvent, AlertKind, AlertSeverity, QuotaStatus};
 
 /// Detects when a previously unseen application makes its first network connection.
 #[derive(Debug, Default)]
@@ -15,7 +15,7 @@ impl FirstAccessDetector {
     #[must_use]
     pub fn with_known(paths: impl IntoIterator<Item = String>) -> Self {
         Self {
-            known_exe_paths: paths.into_iter().collect(),
+            known_exe_paths: paths.into_iter().map(|p| p.to_lowercase()).collect(),
         }
     }
 
@@ -25,14 +25,18 @@ impl FirstAccessDetector {
         app_id: i64,
         exe_path: &str,
         display_name: &str,
+        first_host: Option<&str>,
     ) -> Option<AlertEvent> {
         if self.known_exe_paths.insert(exe_path.to_lowercase()) {
+            let target = first_host
+                .map(|h| format!(" initiated its first network connection to {h}"))
+                .unwrap_or_else(|| " accessed the network for the first time".to_string());
             Some(AlertEvent {
                 id: 0,
                 created_at: Utc::now(),
                 severity: AlertSeverity::Info,
                 kind: AlertKind::FirstNetworkAccess,
-                title: format!("{display_name} accessed the network for the first time"),
+                title: format!("{display_name}{target}"),
                 detail: format!("Executable: {exe_path}"),
                 app_id: Some(app_id),
                 host_id: None,
@@ -44,16 +48,287 @@ impl FirstAccessDetector {
     }
 }
 
+/// Detects when a known executable's SHA-256 digest changes on disk (update or tampering).
+#[derive(Debug, Default)]
+pub struct BinaryChangeDetector {
+    alerted_pairs: HashSet<(String, String)>,
+}
+
+impl BinaryChangeDetector {
+    pub fn check_change(
+        &mut self,
+        app_id: i64,
+        exe_path: &str,
+        display_name: &str,
+        previous_sha256: Option<&str>,
+        current_sha256: Option<&str>,
+    ) -> Option<AlertEvent> {
+        let (Some(prev), Some(curr)) = (previous_sha256, current_sha256) else {
+            return None;
+        };
+        if prev == curr {
+            return None;
+        }
+        let key = (exe_path.to_lowercase(), curr.to_string());
+        if !self.alerted_pairs.insert(key) {
+            return None;
+        }
+        Some(AlertEvent {
+            id: 0,
+            created_at: Utc::now(),
+            severity: AlertSeverity::Warning,
+            kind: AlertKind::AppBinaryChanged,
+            title: format!("{display_name} executable binary changed on disk"),
+            detail: format!(
+                "SHA-256 changed from {}… to {}… ({exe_path})",
+                &prev[..prev.len().min(12)],
+                &curr[..curr.len().min(12)]
+            ),
+            app_id: Some(app_id),
+            host_id: None,
+            is_read: false,
+        })
+    }
+}
+
+/// Snapshot of critical OS networking configuration monitored for silent tampering.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SystemIntegritySnapshot {
+    pub hosts_sha256: Option<String>,
+    pub dns_servers: Vec<String>,
+    pub proxy_enabled: bool,
+    pub proxy_server: Option<String>,
+}
+
+/// Detects changes to the OS `hosts` file, active DNS servers, or Windows proxy settings.
+#[derive(Debug, Default)]
+pub struct SystemIntegrityDetector {
+    baseline: Option<SystemIntegritySnapshot>,
+}
+
+impl SystemIntegrityDetector {
+    /// Evaluates a fresh OS snapshot against the last known baseline and returns any new alerts.
+    pub fn evaluate(&mut self, current: SystemIntegritySnapshot) -> Vec<AlertEvent> {
+        let Some(prev) = self.baseline.replace(current.clone()) else {
+            // First snapshot establishes baseline without noisy startup alerts
+            return Vec::new();
+        };
+
+        let mut alerts = Vec::new();
+
+        if prev.hosts_sha256.is_some()
+            && current.hosts_sha256.is_some()
+            && prev.hosts_sha256 != current.hosts_sha256
+        {
+            alerts.push(AlertEvent {
+                id: 0,
+                created_at: Utc::now(),
+                severity: AlertSeverity::Warning,
+                kind: AlertKind::HostsFileChanged,
+                title: "Windows hosts file was modified".to_string(),
+                detail: r"Detected a content change in C:\Windows\System32\drivers\etc\hosts."
+                    .to_string(),
+                app_id: None,
+                host_id: None,
+                is_read: false,
+            });
+        }
+
+        if !prev.dns_servers.is_empty()
+            && !current.dns_servers.is_empty()
+            && prev.dns_servers != current.dns_servers
+        {
+            alerts.push(AlertEvent {
+                id: 0,
+                created_at: Utc::now(),
+                severity: AlertSeverity::Warning,
+                kind: AlertKind::DnsConfigChanged,
+                title: "System DNS server configuration changed".to_string(),
+                detail: format!(
+                    "DNS servers changed from [{}] to [{}]",
+                    prev.dns_servers.join(", "),
+                    current.dns_servers.join(", ")
+                ),
+                app_id: None,
+                host_id: None,
+                is_read: false,
+            });
+        }
+
+        if prev.proxy_enabled != current.proxy_enabled || prev.proxy_server != current.proxy_server
+        {
+            let desc = if current.proxy_enabled {
+                format!(
+                    "System proxy enabled ({})",
+                    current.proxy_server.as_deref().unwrap_or("unspecified")
+                )
+            } else {
+                "System proxy disabled".to_string()
+            };
+            alerts.push(AlertEvent {
+                id: 0,
+                created_at: Utc::now(),
+                severity: AlertSeverity::Warning,
+                kind: AlertKind::ProxyConfigChanged,
+                title: "Windows proxy settings changed".to_string(),
+                detail: desc,
+                app_id: None,
+                host_id: None,
+                is_read: false,
+            });
+        }
+
+        alerts
+    }
+}
+
+/// Fires once when WAN usage crosses the user's configured warning threshold or 100% cap.
+#[derive(Debug, Default)]
+pub struct BandwidthQuotaDetector {
+    warned_threshold: bool,
+    warned_exceeded: bool,
+}
+
+impl BandwidthQuotaDetector {
+    pub fn reset(&mut self) {
+        self.warned_threshold = false;
+        self.warned_exceeded = false;
+    }
+
+    pub fn evaluate(&mut self, status: &QuotaStatus) -> Option<AlertEvent> {
+        let quota = status.quota.as_ref()?;
+        if !quota.enabled || quota.limit_bytes == 0 {
+            return None;
+        }
+
+        if status.percent_used >= 100 && !self.warned_exceeded {
+            self.warned_exceeded = true;
+            self.warned_threshold = true;
+            return Some(AlertEvent {
+                id: 0,
+                created_at: Utc::now(),
+                severity: AlertSeverity::Critical,
+                kind: AlertKind::BandwidthQuotaWarning,
+                title: format!("Bandwidth cap exceeded ({}%)", status.percent_used),
+                detail: format!(
+                    "Quota '{}' reached {} of {} bytes",
+                    quota.name, status.used_bytes, quota.limit_bytes
+                ),
+                app_id: None,
+                host_id: None,
+                is_read: false,
+            });
+        }
+
+        if status.percent_used >= quota.warn_percent && !self.warned_threshold {
+            self.warned_threshold = true;
+            return Some(AlertEvent {
+                id: 0,
+                created_at: Utc::now(),
+                severity: AlertSeverity::Warning,
+                kind: AlertKind::BandwidthQuotaWarning,
+                title: format!("Bandwidth usage reached {}% of your cap", status.percent_used),
+                detail: format!(
+                    "Quota '{}' reached {} of {} bytes (warning at {}%)",
+                    quota.name, status.used_bytes, quota.limit_bytes, quota.warn_percent
+                ),
+                app_id: None,
+                host_id: None,
+                is_read: false,
+            });
+        }
+
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use netpane_core_model::{QuotaPeriod, UsageQuota};
 
     #[test]
     fn alerts_only_on_first_seen_app() {
         let mut detector = FirstAccessDetector::default();
-        let first = detector.observe_app(1, r"C:\App\tool.exe", "Tool");
-        let second = detector.observe_app(1, r"c:\app\tool.exe", "Tool");
+        let first = detector.observe_app(1, r"C:\App\tool.exe", "Tool", Some("api.github.com"));
+        let second = detector.observe_app(1, r"c:\app\tool.exe", "Tool", Some("api.github.com"));
         assert!(first.is_some());
         assert!(second.is_none());
+    }
+
+    #[test]
+    fn alerts_when_binary_hash_changes_once_per_new_hash() {
+        let mut det = BinaryChangeDetector::default();
+        assert!(det
+            .check_change(1, r"C:\a.exe", "App", Some("aaa"), Some("aaa"))
+            .is_none());
+        assert!(det
+            .check_change(1, r"C:\a.exe", "App", Some("aaa"), Some("bbb"))
+            .is_some());
+        assert!(det
+            .check_change(1, r"C:\a.exe", "App", Some("aaa"), Some("bbb"))
+            .is_none());
+    }
+
+    #[test]
+    fn detects_hosts_dns_and_proxy_changes() {
+        let mut det = SystemIntegrityDetector::default();
+        let base = SystemIntegritySnapshot {
+            hosts_sha256: Some("h1".to_string()),
+            dns_servers: vec!["1.1.1.1".to_string()],
+            proxy_enabled: false,
+            proxy_server: None,
+        };
+        assert!(det.evaluate(base).is_empty());
+
+        let modified = SystemIntegritySnapshot {
+            hosts_sha256: Some("h2".to_string()),
+            dns_servers: vec!["8.8.8.8".to_string()],
+            proxy_enabled: true,
+            proxy_server: Some("127.0.0.1:8888".to_string()),
+        };
+        let alerts = det.evaluate(modified);
+        assert_eq!(alerts.len(), 3);
+    }
+
+    #[test]
+    fn detects_bandwidth_quota_thresholds() {
+        let mut det = BandwidthQuotaDetector::default();
+        let quota = UsageQuota {
+            id: 1,
+            name: "Home Plan".to_string(),
+            limit_bytes: 1_000,
+            period: QuotaPeriod::Monthly,
+            reset_day: 1,
+            warn_percent: 80,
+            enabled: true,
+        };
+        let under = QuotaStatus {
+            quota: Some(quota.clone()),
+            used_bytes: 500,
+            percent_used: 50,
+        };
+        assert!(det.evaluate(&under).is_none());
+
+        let warn = QuotaStatus {
+            quota: Some(quota.clone()),
+            used_bytes: 850,
+            percent_used: 85,
+        };
+        assert_eq!(
+            det.evaluate(&warn).map(|a| a.severity),
+            Some(AlertSeverity::Warning)
+        );
+        assert!(det.evaluate(&warn).is_none());
+
+        let over = QuotaStatus {
+            quota: Some(quota),
+            used_bytes: 1_050,
+            percent_used: 105,
+        };
+        assert_eq!(
+            det.evaluate(&over).map(|a| a.severity),
+            Some(AlertSeverity::Critical)
+        );
     }
 }

@@ -52,7 +52,7 @@ impl NetpaneTray {
         let _ = menu.append(&PredefinedMenuItem::separator());
         let _ = menu.append(&quit_item);
 
-        static ICON_PNG: &[u8] = include_bytes!("../../desktop/src-tauri/icons/32x32.png");
+        static ICON_PNG: &[u8] = include_bytes!("../../../assets/icons/32x32.png");
         let icon = decode_png_rgba(ICON_PNG)
             .and_then(|(w, h, rgba)| tray_icon::Icon::from_rgba(rgba, w, h).ok())?;
 

@@ -1,31 +1,52 @@
 <#
 .SYNOPSIS
-    Builds the release Netpane Windows daemon + Tauri v2 desktop installers (.exe NSIS & .msi).
+    Builds the pure-Rust Netpane Windows binaries (`netpane.exe` + `netpane-daemon.exe`),
+    portable release ZIP, and optional NSIS Windows Installer (.exe).
 .DESCRIPTION
-    Compiles `netpane-daemon.exe` in release mode, stages it alongside the desktop app bundle,
-    and runs `npm run tauri build` to produce clean Windows installers under
-    `target/release/bundle/`.
+    Compiles both `netpane-daemon` and the native GPUI `netpane-desktop` app in release mode
+    with zero Node.js or WebView2 dependencies, packages a portable ZIP under
+    `target/release/bundle/`, and builds `Netpane-<version>-x64-setup.exe` when `makensis`
+    is installed.
 #>
 $ErrorActionPreference = "Stop"
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 Set-Location $repoRoot
 
-Write-Host "[1/3] Building netpane-daemon (release)..." -ForegroundColor Cyan
-cargo build --release -p netpane-daemon
+$version = "0.1.0"
+$cargoToml = Get-Content (Join-Path $repoRoot "Cargo.toml") -Raw
+if ($cargoToml -match 'version\s*=\s*"([^"]+)"') {
+    $version = $Matches[1]
+}
+
+Write-Host "[1/3] Building pure-Rust netpane-daemon + netpane (GPUI release)..." -ForegroundColor Cyan
+cargo build --release -p netpane-daemon -p netpane-desktop
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-$stageDir = Join-Path $repoRoot "apps\desktop\src-tauri\resources"
+$bundleDir = Join-Path $repoRoot "target\release\bundle"
+$stageDir = Join-Path $bundleDir "portable-stage"
+New-Item -ItemType Directory -Force -Path $bundleDir | Out-Null
+if (Test-Path $stageDir) { Remove-Item -Recurse -Force $stageDir }
 New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
-Copy-Item -Force (Join-Path $repoRoot "target\release\netpane-daemon.exe") (Join-Path $stageDir "netpane-daemon.exe")
 
-Write-Host "[2/3] Installing & building desktop frontend..." -ForegroundColor Cyan
-Set-Location (Join-Path $repoRoot "apps\desktop")
-npm ci
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+Write-Host "[2/3] Packaging portable ZIP archive..." -ForegroundColor Cyan
+Copy-Item -Force (Join-Path $repoRoot "target\release\netpane.exe") $stageDir
+Copy-Item -Force (Join-Path $repoRoot "target\release\netpane-daemon.exe") $stageDir
+Copy-Item -Force (Join-Path $repoRoot "LICENSE") $stageDir
+Copy-Item -Force (Join-Path $repoRoot "THIRD_PARTY_NOTICES.md") $stageDir
 
-Write-Host "[3/3] Packaging Tauri v2 Windows installers (NSIS .exe + MSI)..." -ForegroundColor Cyan
-npm run tauri build
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+$zipPath = Join-Path $bundleDir "Netpane-$version-windows-x64-portable.zip"
+if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
+Compress-Archive -Path (Join-Path $stageDir "*") -DestinationPath $zipPath
+Remove-Item -Recurse -Force $stageDir
+Write-Host "Portable archive ready: $zipPath" -ForegroundColor Green
 
-Write-Host "Done! Installers are ready under target\release\bundle\" -ForegroundColor Green
+$makensis = Get-Command makensis -ErrorAction SilentlyContinue
+if ($makensis) {
+    Write-Host "[3/3] Building Windows NSIS Installer (.exe)..." -ForegroundColor Cyan
+    & $makensis.Source "/DVERSION=$version" (Join-Path $repoRoot "installer\netpane.nsi")
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    Write-Host "Installer ready under $bundleDir" -ForegroundColor Green
+} else {
+    Write-Host "[3/3] Skipping NSIS .exe (makensis not found on PATH; portable ZIP was built cleanly)." -ForegroundColor Yellow
+}

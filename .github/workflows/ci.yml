@@ -10,8 +10,8 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  rust-check:
-    name: Rust Format, Clippy & Tests (Windows)
+  rust-ci:
+    name: Pure-Rust Format, Clippy, Tests & Release Check (Windows)
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -28,31 +28,11 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all --check
 
-      - name: Run Clippy on core workspace crates
-        run: cargo clippy --workspace --exclude netpane-desktop --all-targets -- -D warnings
+      - name: Run Clippy across entire workspace
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Run unit & replay tests
-        run: cargo test --workspace --exclude netpane-desktop
+      - name: Run all workspace unit & replay tests
+        run: cargo test --workspace
 
-  desktop-frontend:
-    name: Desktop UI Typecheck & Build
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: apps/desktop
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: apps/desktop/package-lock.json
-
-      - name: Install frontend dependencies
-        run: npm ci
-
-      - name: Typecheck & build frontend bundle
-        run: npm run build
+      - name: Verify release build (daemon + GPUI desktop app)
+        run: cargo build --release -p netpane-daemon -p netpane-desktop

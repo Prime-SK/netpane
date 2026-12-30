@@ -213,6 +213,21 @@ pub struct QuotaStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveNetworkInfo {
+    pub network_name: String,
+    pub adapter_name: String,
+    pub adapter_description: String,
+    pub adapter_kind: NetworkAdapterKind,
+    pub mac_addr: Option<String>,
+    pub ipv4_addr: Option<String>,
+    pub prefix_len: Option<u8>,
+    pub ipv6_addr: Option<String>,
+    pub gateway_ip: Option<String>,
+    pub dns_servers: Vec<String>,
+    pub link_speed_mbps: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LanDevice {
     pub mac_addr: String,
     pub ip_addr: String,

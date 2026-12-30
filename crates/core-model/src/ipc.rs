@@ -7,8 +7,8 @@ use crate::{
     firewall::{FirewallAction, FirewallMode, FirewallSnapshot},
     protocol::ProtocolKind,
     traffic::{
-        GraphSnapshot, LanDevice, NetworkRecord, NetworkScope, QuotaStatus, SignatureStatus,
-        TimeRange, TrafficDirection, TrafficTick, UsageQuota, UsageSummary,
+        ActiveNetworkInfo, GraphSnapshot, LanDevice, NetworkRecord, NetworkScope, QuotaStatus,
+        SignatureStatus, TimeRange, TrafficDirection, TrafficTick, UsageQuota, UsageSummary,
     },
 };
 
@@ -48,6 +48,7 @@ pub struct DaemonStatus {
     pub connected_via_pipe: bool,
     pub running_as_service: bool,
     pub current_network_name: Option<String>,
+    pub active_network: Option<ActiveNetworkInfo>,
     pub db_path: String,
     pub db_size_bytes: u64,
     pub cpu_percent: u8,

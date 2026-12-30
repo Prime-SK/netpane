@@ -9,6 +9,7 @@ use crate::app::{NetpaneRoot, OpenPopover};
 use crate::assets::Icon;
 use crate::format::format_bytes;
 use crate::graph_canvas::firewall_hero_wave_element;
+use crate::settings_modal::SettingsSection;
 use crate::theme::{elev_menu, Palette};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -246,14 +247,15 @@ impl NetpaneRoot {
         .detach();
     }
 
-    fn check_app_virustotal(&mut self, app_id: i64, cx: &mut Context<Self>) {
+    fn check_app_virustotal(
+        &mut self,
+        app_id: i64,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
         let api_key = self.vt_api_key.trim().to_string();
         if api_key.is_empty() {
-            self.show_toast(
-                "Add your free VirusTotal v3 API key in Settings -> Security first.".to_string(),
-                false,
-                cx,
-            );
+            self.open_settings(SettingsSection::Security, window, cx);
             return;
         }
         self.vt_loading_app = Some(app_id);
@@ -1210,8 +1212,8 @@ impl NetpaneRoot {
                 .gap(px(5.0))
                 .cursor_pointer()
                 .hover(move |s| s.bg(p.bg_hover))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.check_app_virustotal(app_id, cx);
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.check_app_virustotal(app_id, window, cx);
                 }))
                 .child(
                     svg()

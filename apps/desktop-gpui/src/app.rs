@@ -29,6 +29,8 @@ use crate::graph_canvas::{
     time_scrubber_element, traffic_canvas_element, ScrubberPaintData, TrafficPaintData,
     SCRUBBER_TRACK_PAD,
 };
+use crate::prefs::UiPrefs;
+use crate::settings_modal::SettingsSection;
 use crate::text_input::{InputChanged, InputSubmit, SimpleInput};
 use crate::theme::{elev_menu, AppTheme, Palette, UiFont};
 use crate::things_view::ThingsFilter;
@@ -209,10 +211,11 @@ enum ScrubberDragMode {
     Pan,
 }
 
-/// Shared flag consulted by `on_window_should_close` so Close to Tray works cleanly.
+/// Shared handles consulted by window lifecycle callbacks and Floating Mini Viewer.
 #[derive(Clone)]
 pub struct AppShellHandles {
     pub minimize_to_tray: Arc<AtomicBool>,
+    pub is_dark_theme: Arc<AtomicBool>,
     pub on_toggle_mini: Arc<dyn Fn(&mut gpui::App) + Send + Sync>,
 }
 
@@ -228,13 +231,18 @@ pub struct NetpaneRoot {
     pub(crate) open_popover: Option<OpenPopover>,
     pub(crate) incognito: bool,
     pub(crate) alerts_snoozed: bool,
+    pub(crate) threat_guard_enabled: bool,
     pub(crate) show_hardware: bool,
     pub(crate) unread_alerts: usize,
     pub(crate) status: Option<DaemonStatus>,
-    pub(crate) notice: Option<String>,
     pub(crate) toast: Option<(u64, String, bool)>,
     toast_seq: u64,
     pub(crate) confirm_action: Option<ConfirmAction>,
+    pub(crate) settings_open: bool,
+    pub(crate) settings_section: SettingsSection,
+    pub(crate) vt_reveal_key: bool,
+    pub(crate) vt_key_input: Entity<SimpleInput>,
+    pub(crate) db_vacuuming: bool,
 
     // Shared network picker + inline Group / Rename state
     pub(crate) selected_network: Option<String>,
@@ -330,7 +338,14 @@ impl NetpaneRoot {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
         let today = today_local();
-        let theme = AppTheme::Dark;
+        let prefs = UiPrefs::load();
+        let theme = prefs.theme();
+        handles
+            .minimize_to_tray
+            .store(prefs.minimize_to_tray, Ordering::Relaxed);
+        handles
+            .is_dark_theme
+            .store(theme.is_dark(), Ordering::Relaxed);
 
         let quota_name_input =
             cx.new(|cx| SimpleInput::new("Monthly ISP Cap", "Monthly ISP Cap", false, theme, cx));
@@ -347,6 +362,18 @@ impl NetpaneRoot {
             cx.new(|cx| SimpleInput::new("Friendly name (e.g. My Phone)", "", false, theme, cx));
         let alerts_search_input =
             cx.new(|cx| SimpleInput::new("Filter alerts...", "", false, theme, cx));
+        let vt_initial = prefs.vt_api_key.clone();
+        let vt_key_input = cx.new(|cx| {
+            let mut inp = SimpleInput::new(
+                "Paste your personal VirusTotal v3 API key",
+                vt_initial,
+                false,
+                theme,
+                cx,
+            );
+            inp.set_masked(true, cx);
+            inp
+        });
 
         for inp in [&quota_name_input, &quota_limit_input, &quota_warn_input] {
             cx.subscribe(inp, |this, _, _: &InputSubmit, cx| {
@@ -370,6 +397,12 @@ impl NetpaneRoot {
             this.commit_edit_lan_device(cx);
         })
         .detach();
+        cx.subscribe(&vt_key_input, |this, _, _: &InputSubmit, cx| {
+            if this.settings_open {
+                this.save_vt_api_key(cx);
+            }
+        })
+        .detach();
 
         let app = Self {
             backend,
@@ -382,13 +415,18 @@ impl NetpaneRoot {
             open_popover: None,
             incognito: false,
             alerts_snoozed: false,
-            show_hardware: true,
+            threat_guard_enabled: true,
+            show_hardware: prefs.show_hardware,
             unread_alerts: 0,
             status: None,
-            notice: None,
             toast: None,
             toast_seq: 0,
             confirm_action: None,
+            settings_open: false,
+            settings_section: SettingsSection::General,
+            vt_reveal_key: false,
+            vt_key_input,
+            db_vacuuming: false,
             selected_network: None,
             networks: Vec::new(),
             network_managing: false,
@@ -438,7 +476,7 @@ impl NetpaneRoot {
             fw_show_inactive: true,
             fw_search_input,
             fw_new_profile_input,
-            vt_api_key: String::new(),
+            vt_api_key: prefs.vt_api_key,
             vt_results: HashMap::new(),
             vt_loading_app: None,
             lan_devices: Vec::new(),
@@ -485,6 +523,28 @@ impl NetpaneRoot {
         .detach();
     }
 
+    pub(crate) fn persist_prefs(&self) {
+        UiPrefs {
+            dark_theme: self.theme.is_dark(),
+            minimize_to_tray: self.handles.minimize_to_tray.load(Ordering::Relaxed),
+            show_hardware: self.show_hardware,
+            vt_api_key: self.vt_api_key.clone(),
+        }
+        .save();
+    }
+
+    pub(crate) fn set_theme(&mut self, next: AppTheme, cx: &mut Context<Self>) {
+        if self.theme != next {
+            self.theme = next;
+            self.handles
+                .is_dark_theme
+                .store(next.is_dark(), Ordering::Relaxed);
+            self.sync_input_themes(cx);
+            self.persist_prefs();
+            cx.notify();
+        }
+    }
+
     fn sync_input_themes(&self, cx: &mut Context<Self>) {
         let theme = self.theme;
         for inp in [
@@ -496,6 +556,7 @@ impl NetpaneRoot {
             &self.things_search_input,
             &self.things_edit_name_input,
             &self.alerts_search_input,
+            &self.vt_key_input,
         ] {
             inp.update(cx, |i, cx| i.set_theme(theme, cx));
         }
@@ -575,6 +636,7 @@ impl NetpaneRoot {
                 if let Ok(IpcResponse::Pong(st)) = res {
                     state.incognito = st.incognito_enabled;
                     state.alerts_snoozed = st.alerts_snoozed;
+                    state.threat_guard_enabled = st.threat_guard_enabled;
                     state.status = Some(st);
                     cx.notify();
                 }
@@ -603,6 +665,7 @@ impl NetpaneRoot {
                 if let Ok(IpcResponse::Pong(st)) = st_res {
                     state.incognito = st.incognito_enabled;
                     state.alerts_snoozed = st.alerts_snoozed;
+                    state.threat_guard_enabled = st.threat_guard_enabled;
                     state.status = Some(st);
                 }
                 if let Ok(IpcResponse::Networks(nets)) = nets_res {
@@ -670,7 +733,7 @@ impl NetpaneRoot {
         .detach();
     }
 
-    fn send_fire_and_forget(&self, req: IpcRequest, cx: &mut Context<Self>) {
+    pub(crate) fn send_fire_and_forget(&self, req: IpcRequest, cx: &mut Context<Self>) {
         let backend = self.backend.clone();
         cx.spawn(async move |this, cx| {
             let _ = cx
@@ -773,6 +836,9 @@ impl NetpaneRoot {
     fn handle_key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         if ev.keystroke.key == "escape" {
             if self.confirm_action.take().is_some() {
+                cx.notify();
+            } else if self.settings_open {
+                self.settings_open = false;
                 cx.notify();
             } else if self.quota_modal_open {
                 self.quota_modal_open = false;
@@ -1432,6 +1498,7 @@ impl NetpaneRoot {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.show_hardware = !this.show_hardware;
+                    this.persist_prefs();
                     cx.notify();
                 }))
                 .child(svg().path(Icon::Cpu.path()).size(px(14.0)).text_color(
@@ -2461,10 +2528,8 @@ impl NetpaneRoot {
                 "Settings...",
                 "",
                 p.text_primary,
-                cx.listener(|this, _, _, cx| {
-                    this.open_popover = None;
-                    this.notice = Some("Settings modal arrives in Stage 6.".to_string());
-                    cx.notify();
+                cx.listener(|this, _, window, cx| {
+                    this.open_settings(SettingsSection::General, window, cx);
                 }),
             ))
             .child(self.menu_row(
@@ -2475,8 +2540,8 @@ impl NetpaneRoot {
                 if is_dark { "Light" } else { "Dark" },
                 p.text_primary,
                 cx.listener(|this, _, _, cx| {
-                    this.theme = this.theme.toggle();
-                    this.sync_input_themes(cx);
+                    let next = this.theme.toggle();
+                    this.set_theme(next, cx);
                     this.open_popover = None;
                     cx.notify();
                 }),
@@ -2523,6 +2588,7 @@ impl NetpaneRoot {
                     this.handles
                         .minimize_to_tray
                         .store(!prev, Ordering::Relaxed);
+                    this.persist_prefs();
                     this.open_popover = None;
                     cx.notify();
                 }),
@@ -3396,6 +3462,10 @@ impl Render for NetpaneRoot {
 
         if let Some(quota_modal) = self.render_quota_modal(p, self.theme.is_dark(), cx) {
             root = root.child(quota_modal);
+        }
+
+        if let Some(settings_modal) = self.render_settings_modal(p, self.theme.is_dark(), cx) {
+            root = root.child(settings_modal);
         }
 
         if let Some(ask_stack) = self.render_ask_prompts(p, self.theme.is_dark(), cx) {

@@ -11,6 +11,8 @@ mod format;
 mod graph_canvas;
 mod helpers;
 mod mini_window;
+mod prefs;
+mod settings_modal;
 mod text_input;
 mod theme;
 mod things_view;
@@ -34,6 +36,7 @@ use crate::app::{AppShellHandles, NetpaneRoot};
 use crate::assets::NetpaneAssets;
 use crate::backend::BackendClient;
 use crate::mini_window::MiniViewer;
+use crate::prefs::UiPrefs;
 use crate::theme::AppTheme;
 use crate::tray::{NetpaneTray, TrayAction};
 
@@ -95,7 +98,12 @@ fn open_main_window(
     }
 }
 
-fn toggle_mini_window(cx: &mut App, backend: BackendClient, registry: Arc<Mutex<WindowRegistry>>) {
+fn toggle_mini_window(
+    cx: &mut App,
+    backend: BackendClient,
+    is_dark: Arc<AtomicBool>,
+    registry: Arc<Mutex<WindowRegistry>>,
+) {
     if let Ok(mut guard) = registry.lock() {
         if let Some(existing) = guard.mini.take() {
             let _ = existing.update(cx, |_, window, _| window.remove_window());
@@ -118,6 +126,11 @@ fn toggle_mini_window(cx: &mut App, backend: BackendClient, registry: Arc<Mutex<
         ..Default::default()
     };
 
+    let theme = if is_dark.load(Ordering::Relaxed) {
+        AppTheme::Dark
+    } else {
+        AppTheme::Light
+    };
     let reg_for_close = Arc::clone(&registry);
     if let Ok(handle) = cx.open_window(options, move |window, cx| {
         window.on_window_should_close(cx, move |_, _| {
@@ -126,7 +139,7 @@ fn toggle_mini_window(cx: &mut App, backend: BackendClient, registry: Arc<Mutex<
             }
             true
         });
-        cx.new(|cx| MiniViewer::new(backend, AppTheme::Dark, cx))
+        cx.new(|cx| MiniViewer::new(backend, theme, cx))
     }) {
         if let Ok(mut guard) = registry.lock() {
             guard.mini = Some(handle.into());
@@ -147,19 +160,28 @@ fn main() {
         .with_quit_mode(QuitMode::Explicit);
 
     app.run(|cx: &mut App| {
+        let initial_prefs = UiPrefs::load();
         let backend = BackendClient::new();
         let tray = NetpaneTray::build();
         let registry = Arc::new(Mutex::new(WindowRegistry::default()));
-        let minimize_to_tray = Arc::new(AtomicBool::new(true));
+        let minimize_to_tray = Arc::new(AtomicBool::new(initial_prefs.minimize_to_tray));
+        let is_dark_theme = Arc::new(AtomicBool::new(initial_prefs.dark_theme));
 
         let mini_backend = backend.clone();
+        let mini_dark = Arc::clone(&is_dark_theme);
         let mini_reg = Arc::clone(&registry);
         let on_toggle_mini: Arc<dyn Fn(&mut App) + Send + Sync> = Arc::new(move |cx: &mut App| {
-            toggle_mini_window(cx, mini_backend.clone(), Arc::clone(&mini_reg));
+            toggle_mini_window(
+                cx,
+                mini_backend.clone(),
+                Arc::clone(&mini_dark),
+                Arc::clone(&mini_reg),
+            );
         });
 
         let handles = AppShellHandles {
             minimize_to_tray: Arc::clone(&minimize_to_tray),
+            is_dark_theme: Arc::clone(&is_dark_theme),
             on_toggle_mini: Arc::clone(&on_toggle_mini),
         };
 
@@ -170,6 +192,7 @@ fn main() {
         if let Some(tray) = tray {
             let tray_backend = backend.clone();
             let tray_handles = handles.clone();
+            let tray_dark = Arc::clone(&is_dark_theme);
             let tray_reg = Arc::clone(&registry);
             cx.spawn(async move |cx| {
                 // Keep tray handle alive for the entire app lifetime
@@ -198,6 +221,7 @@ fn main() {
                                     toggle_mini_window(
                                         cx,
                                         tray_backend.clone(),
+                                        Arc::clone(&tray_dark),
                                         Arc::clone(&tray_reg),
                                     );
                                 }

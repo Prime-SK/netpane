@@ -7,7 +7,7 @@
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg" alt="License: GPL-3.0-or-later" /></a>
     <img src="https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6.svg" alt="Platform: Windows 10/11" />
     <img src="https://img.shields.io/badge/built%20with-Rust%20%2B%20Tauri%20v2-orange.svg" alt="Built with Rust and Tauri v2" />
-    <img src="https://img.shields.io/badge/status-Phase%200%20Foundation-yellow.svg" alt="Status: Phase 0" />
+    <img src="https://img.shields.io/badge/status-Active%20Development%20(Phase%202)-22c55e.svg" alt="Status: Active Development (Phase 2)" />
   </p>
 </div>
 
@@ -19,16 +19,20 @@ Most network monitors force an awkward trade-off: either raw command-line tables
 
 **Netpane** gives you a calm, visual, real-time window into everything happening on your network — backed by a lightweight Rust background service, with **unlimited local history**, **zero telemetry**, and **no paywalls**.
 
-## Planned Desktop Features (Windows First)
+## Desktop Features (Windows First)
 
-- **Live Traffic Graph & Time Machine:** Smooth 60 FPS incoming/outgoing area chart with click-and-drag time selection, breakdowns by **Apps**, **Traffic**, **Publishers**, and **Hosts**, plus unlimited scrollable history powered by automatic SQLite rollups (`1s` / `1m` / `1h`).
-- **Usage Analytics:** Donut totals, **LAN vs. WAN** split comparison, ranked Apps / Hosts / Traffic Type tables with dual-color download/upload bars, ISP data caps, and CSV/JSON exports.
-- **Personal Firewall:** Native **Windows Filtering Platform (WFP)** engine with one-click Block/Allow toggles, Firewall Profiles (Home / Public / Work), Lockdown Mode, and Ask-to-Connect prompts.
-- **Security Alerts:** 100% local detectors for first-time app connections, binary/signature changes, DNS/hosts/proxy modifications, ARP spoofing, and Evil Twin Wi-Fi.
-- **Things (LAN Scanner):** Discover devices on your Wi-Fi/Ethernet subnet with offline IEEE OUI vendor detection, custom labels, and new-device alerts.
-- **Daily Comfort:** Floating translucent **Mini Graph**, **Incognito Mode**, crisp Light & Dark themes, and ultra-low system-tray memory usage.
+### Working Today (Phases 1 & 2)
+- **Live 60 FPS Traffic Graph & Time Machine:** Smooth gliding incoming/outgoing area chart with synchronized vertical time gridlines, click-and-drag slice inspection, breakdowns by **Apps**, **Traffic**, **Publishers**, and **Hosts**, plus unlimited local history via automatic SQLite rollups (`1s` / `1m` / `1h`).
+- **Usage Analytics, Calendar & Per-Network Filtering:** Full `Day` / `Week` / `Month` / `Custom` calendar picker, automatic Windows Wi-Fi / Ethernet / Cellular network detection, custom **Network Grouping** (combine Home Wi-Fi and Home Ethernet into one view while ignoring Mobile Hotspot or Campus Wi-Fi), donut totals, **LAN vs. WAN** comparison, ISP data caps, and unlimited CSV/JSON exports.
+- **Native Windows WFP Personal Firewall:** User-mode **Windows Filtering Platform (WFP)** engine with one-click Block/Allow flame toggles, custom **Firewall Profiles** (Home / Public / Work / Custom), and instant **Lockdown Mode** kill-switch.
+- **Local Security Alerts:** 100% local detectors for first-time app connections, binary SHA-256 changes, Authenticode signature checks (`WinVerifyTrust`), `hosts`/DNS/proxy changes, and bandwidth data cap alerts, paired with grouped Alerts view and quiet toasts.
+- **Daily Comfort:** Always-on-top **Floating Mini Viewer**, System Tray quick toggles (`Mini Viewer`, `Lockdown`, `Incognito`, `Close to Tray`), and Light & Dark themes.
 
-> **Roadmap Note:** We are building the **Windows Desktop app to 100% completion first**. A companion Android app sharing the core Rust crates is planned right after desktop v1.0.
+### Coming Next (Phase 3)
+- **Things (LAN Scanner):** Discover devices on your local network with offline IEEE OUI vendor lookup, custom labels, and new-device alerts.
+- **Ask-to-Connect Mode & Network Guards:** Live Allow/Block prompts for new apps, ARP spoofing & Evil Twin Wi-Fi detection, offline GeoIP country flags, and signed Windows installers (`.msi` / `.exe`).
+
+> **Roadmap Note:** We are building the **Windows Desktop app to 100% completion first**. A companion Android app sharing the core Rust crates via UniFFI is planned right after desktop v1.0.
 
 ## Architecture Overview
 
@@ -82,7 +86,11 @@ cd ..\..
 cargo test --workspace
 cargo clippy --workspace --all-targets
 
-# 3. Launch Desktop UI in development mode
+# 3. (Optional, recommended) Start the elevated daemon in an Administrator PowerShell
+#    for full per-app ETW capture + live Windows WFP firewall blocking:
+cargo run -p netpane-daemon
+
+# 4. Launch the Desktop UI in a standard PowerShell window:
 cd apps\desktop
 npm run tauri dev
 ```

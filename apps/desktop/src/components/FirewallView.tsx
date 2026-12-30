@@ -7,6 +7,7 @@ import {
   Lock,
   Plus,
   Search,
+  Shield,
   ShieldAlert,
   ShieldCheck,
 } from "lucide-react";
@@ -17,11 +18,20 @@ import {
   FirewallSnapshot,
 } from "../api/netpaneApi";
 import { formatBytes, GraphSample } from "../data/previewData";
-import { drawSmoothTrafficWave } from "../utils/timelineMath";
+import {
+  computeTimelineBounds,
+  drawSmoothTrafficWave,
+  prefersReducedMotion,
+} from "../utils/timelineMath";
 
 interface FirewallViewProps {
   snapshot: FirewallSnapshot;
   liveSamples: GraphSample[];
+  bucketSecs: number;
+  windowSpanSecs: number;
+  baseStartTs: number;
+  baseEndTs: number;
+  paused: boolean;
   onToggleEnabled: (enabled: boolean) => void;
   onModeChange: (mode: FirewallMode) => void;
   onSwitchProfile: (profileId: number) => void;
@@ -32,6 +42,11 @@ interface FirewallViewProps {
 export function FirewallView({
   snapshot,
   liveSamples,
+  bucketSecs,
+  windowSpanSecs,
+  baseStartTs,
+  baseEndTs,
+  paused,
   onToggleEnabled,
   onModeChange,
   onSwitchProfile,
@@ -45,64 +60,113 @@ export function FirewallView({
   const [expandedAppId, setExpandedAppId] = useState<number | null>(null);
   const [showInactive, setShowInactive] = useState(true);
   const stripCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const samplesRef = useRef(liveSamples);
+  samplesRef.current = liveSamples;
+  const boundsRef = useRef({ baseStartTs, baseEndTs, windowSpanSecs, bucketSecs });
+  boundsRef.current = { baseStartTs, baseEndTs, windowSpanSecs, bucketSecs };
+  const smoothPeakRef = useRef(50_000);
 
   const activeProfile =
     snapshot.profiles.find((p) => p.id === snapshot.active_profile_id) ?? snapshot.profiles[0];
 
-  // Subtle background traffic wave inside the Firewall top banner
+  // Smooth 60 FPS background traffic wave synchronized with the main Graph timeline
   useEffect(() => {
-    const canvas = stripCanvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-    const dpr = window.devicePixelRatio || 1;
-    const rect = canvas.getBoundingClientRect();
-    if (rect.width === 0 || rect.height === 0) return;
+    const drawStrip = (liveMode: boolean) => {
+      const canvas = stripCanvasRef.current;
+      if (!canvas) return;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
 
-    canvas.width = Math.round(rect.width * dpr);
-    canvas.height = Math.round(rect.height * dpr);
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, rect.width, rect.height);
+      const dpr = window.devicePixelRatio || 1;
+      const rect = canvas.getBoundingClientRect();
+      if (rect.width === 0 || rect.height === 0) return;
 
-    if (liveSamples.length < 2) return;
-    const minTs = liveSamples[0].ts;
-    const maxTs = liveSamples[liveSamples.length - 1].ts;
-    const span = Math.max(1, maxTs - minTs);
-    const xForTs = (ts: number) => ((ts - minTs) / span) * rect.width;
-    const peak = Math.max(
-      16_384,
-      ...liveSamples.map((s) => Math.max(s.bytesIn, s.bytesOut) * 1.2),
-    );
+      const targetW = Math.round(rect.width * dpr);
+      const targetH = Math.round(rect.height * dpr);
+      if (canvas.width !== targetW || canvas.height !== targetH) {
+        canvas.width = targetW;
+        canvas.height = targetH;
+      }
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, rect.width, rect.height);
 
-    drawSmoothTrafficWave(
-      ctx,
-      liveSamples,
-      (s) => s.bytesIn,
-      xForTs,
-      rect.width,
-      8,
-      rect.height,
-      peak,
-      "rgba(240, 196, 25, 0.55)",
-      "rgba(180, 130, 16, 0.14)",
-      "rgba(250, 204, 21, 0.65)",
-      1.1,
-    );
-    drawSmoothTrafficWave(
-      ctx,
-      liveSamples,
-      (s) => s.bytesOut,
-      xForTs,
-      rect.width,
-      8,
-      rect.height,
-      peak,
-      "rgba(225, 38, 92, 0.52)",
-      "rgba(185, 35, 72, 0.14)",
-      "rgba(244, 63, 94, 0.6)",
-      1.1,
-    );
-  }, [liveSamples]);
+      const pts = samplesRef.current;
+      if (pts.length < 2) return;
+
+      const {
+        baseStartTs: staticStart,
+        baseEndTs: staticEnd,
+        windowSpanSecs: spanSecs,
+        bucketSecs: stepSecs,
+      } = boundsRef.current;
+
+      const { leftTs, rightTs } = computeTimelineBounds(
+        staticStart,
+        staticEnd,
+        spanSecs,
+        stepSecs,
+        liveMode,
+      );
+      const visibleSpan = Math.max(1, rightTs - leftTs);
+      const xForTs = (ts: number) => ((ts - leftTs) / visibleSpan) * rect.width;
+
+      const desiredPeak = Math.max(
+        16_384,
+        ...pts.map((s) => Math.max(s.bytesIn, s.bytesOut) * 1.25),
+      );
+      if (liveMode) {
+        smoothPeakRef.current += (desiredPeak - smoothPeakRef.current) * 0.12;
+      } else {
+        smoothPeakRef.current = desiredPeak;
+      }
+      const peak = Math.max(16_384, smoothPeakRef.current);
+
+      drawSmoothTrafficWave(
+        ctx,
+        pts,
+        (s) => s.bytesIn,
+        xForTs,
+        rect.width,
+        8,
+        rect.height,
+        peak,
+        "rgba(240, 196, 25, 0.55)",
+        "rgba(180, 130, 16, 0.14)",
+        "rgba(250, 204, 21, 0.65)",
+        1.1,
+      );
+      drawSmoothTrafficWave(
+        ctx,
+        pts,
+        (s) => s.bytesOut,
+        xForTs,
+        rect.width,
+        8,
+        rect.height,
+        peak,
+        "rgba(225, 38, 92, 0.52)",
+        "rgba(185, 35, 72, 0.14)",
+        "rgba(244, 63, 94, 0.6)",
+        1.1,
+      );
+    };
+
+    const isLive = !paused && !prefersReducedMotion();
+    if (!isLive) {
+      drawStrip(false);
+      return;
+    }
+
+    let rafId = 0;
+    const loop = () => {
+      if (!document.hidden) {
+        drawStrip(true);
+      }
+      rafId = window.requestAnimationFrame(loop);
+    };
+    rafId = window.requestAnimationFrame(loop);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [paused, liveSamples, baseStartTs, baseEndTs, windowSpanSecs, bucketSecs]);
 
   const q = search.trim().toLowerCase();
   const filteredApps = snapshot.apps.filter((app) => {
@@ -278,55 +342,80 @@ export function FirewallView({
         </div>
       </div>
 
-      {/* Live mini-wave Firewall control strip */}
-      <div className="fw-hero-strip">
+      {/* Live 60 FPS mini-wave Firewall control strip */}
+      <div className={`fw-hero-strip ${snapshot.enabled && snapshot.mode === "lockdown" ? "is-lockdown" : ""}`}>
         <canvas ref={stripCanvasRef} className="fw-hero-canvas" />
         <div className="fw-hero-content">
-          <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-            <span style={{ fontWeight: 600, fontSize: 14 }}>Firewall</span>
-            <button
-              type="button"
-              className={`onoff-pill ${snapshot.enabled ? "on" : "off"}`}
-              onClick={() => onToggleEnabled(!snapshot.enabled)}
-            >
-              {snapshot.enabled ? "ON" : "OFF"}
-            </button>
-            <div className="pill-group" style={{ marginLeft: 8 }}>
+          <div className="fw-hero-top">
+            <div className="fw-power-group">
+              <span style={{ fontWeight: 600, fontSize: 14 }}>Firewall</span>
               <button
                 type="button"
-                className={`pill-btn ${snapshot.mode === "click_to_block" ? "active" : ""}`}
-                onClick={() => onModeChange("click_to_block")}
+                className={`onoff-pill ${snapshot.enabled ? "on" : "off"}`}
+                onClick={() => onToggleEnabled(!snapshot.enabled)}
+                title={snapshot.enabled ? "Turn Firewall off" : "Turn Firewall on"}
               >
-                Click to Block
+                {snapshot.enabled ? "ON" : "OFF"}
               </button>
-              <button
-                type="button"
-                className={`pill-btn ${snapshot.mode === "lockdown" ? "active" : ""}`}
-                style={
-                  snapshot.mode === "lockdown"
-                    ? { background: "rgba(239, 68, 68, 0.24)", color: "#fca5a5" }
-                    : undefined
-                }
-                onClick={() => onModeChange("lockdown")}
+            </div>
+
+            <div className="fw-mode-wrap">
+              <span className="fw-mode-label">Mode</span>
+              <div
+                className={`fw-segmented ${!snapshot.enabled ? "is-disabled" : ""}`}
+                role="radiogroup"
+                aria-label="Firewall protection mode"
               >
-                <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
-                  <Lock size={11} />
-                  Lockdown Mode
-                </span>
-              </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={snapshot.mode !== "lockdown"}
+                  className={`fw-seg-btn ${snapshot.mode !== "lockdown" ? "active-normal" : ""}`}
+                  onClick={() => {
+                    if (!snapshot.enabled) onToggleEnabled(true);
+                    if (snapshot.mode !== "click_to_block") onModeChange("click_to_block");
+                  }}
+                >
+                  <Shield size={12} />
+                  <span>Click to Block</span>
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={snapshot.mode === "lockdown"}
+                  className={`fw-seg-btn ${snapshot.mode === "lockdown" ? "active-lockdown" : ""}`}
+                  onClick={() => {
+                    if (!snapshot.enabled) onToggleEnabled(true);
+                    if (snapshot.mode !== "lockdown") onModeChange("lockdown");
+                  }}
+                >
+                  <Lock size={12} />
+                  <span>Lockdown</span>
+                </button>
+              </div>
             </div>
           </div>
 
-          <div className="fw-status-note">
-            {snapshot.wfp_enforced ? (
-              <span style={{ color: "#4ade80" }}>
-                ● Native Windows WFP Active (100% Free)
-              </span>
-            ) : (
-              <span style={{ color: "#fbbf24" }}>
-                ● Rules saved — run <code>netpane-daemon</code> as Admin to enforce live Windows blocks
-              </span>
-            )}
+          <div className="fw-hero-bottom">
+            <span className="fw-mode-explain">
+              {!snapshot.enabled
+                ? "Firewall is off — all apps can connect freely."
+                : snapshot.mode === "lockdown"
+                  ? "Lockdown active — ALL internet traffic is blocked immediately for every app."
+                  : "Normal mode — apps connect freely until you click a flame icon below to block them."}
+            </span>
+
+            <span className="fw-status-note">
+              {snapshot.wfp_enforced ? (
+                <span style={{ color: "#4ade80" }}>
+                  ● Native Windows WFP Active
+                </span>
+              ) : (
+                <span style={{ color: "#fbbf24" }}>
+                  ● Rules saved — run <code>netpane-daemon</code> as Admin for live blocks
+                </span>
+              )}
+            </span>
           </div>
         </div>
       </div>

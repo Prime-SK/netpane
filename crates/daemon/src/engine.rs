@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -18,8 +18,8 @@ use netpane_detector::{
 use netpane_geoip::OfflineGeoResolver;
 use netpane_platform_traits::{RawTrafficEvent, TrafficCollector};
 use netpane_platform_windows::{
-    snapshot_system_integrity, DnsCache, NativeWfpController, WindowsEtwCollector,
-    WindowsProcessInspector,
+    detect_active_network, snapshot_system_integrity, DnsCache, NativeWfpController,
+    WindowsEtwCollector, WindowsProcessInspector,
 };
 use netpane_storage::Storage;
 use tokio::sync::{broadcast, mpsc};
@@ -50,6 +50,8 @@ pub struct NetpaneEngine {
     alerts_snoozed: Arc<AtomicBool>,
     firewall_enabled: Arc<AtomicBool>,
     wfp_enforced: Arc<AtomicBool>,
+    current_network_id: Arc<AtomicI64>,
+    current_network_name: Arc<Mutex<Option<String>>>,
     running: Arc<AtomicBool>,
     started_at: Instant,
     events_tx: broadcast::Sender<DaemonEvent>,
@@ -96,10 +98,15 @@ impl NetpaneEngine {
             alerts_snoozed: Arc::new(AtomicBool::new(false)),
             firewall_enabled: Arc::new(AtomicBool::new(true)),
             wfp_enforced: Arc::new(AtomicBool::new(false)),
+            current_network_id: Arc::new(AtomicI64::new(0)),
+            current_network_name: Arc::new(Mutex::new(None)),
             running: Arc::new(AtomicBool::new(true)),
             started_at: Instant::now(),
             events_tx,
         });
+
+        // Detect active Windows network right at startup so first samples are tagged cleanly
+        engine.refresh_active_network().await;
 
         // Apply any persisted firewall rules via Windows Filtering Platform right at boot
         engine.reconcile_wfp();
@@ -115,7 +122,41 @@ impl NetpaneEngine {
 
         engine.spawn_aggregator(raw_rx);
         engine.spawn_security_watcher();
+        engine.spawn_network_watcher();
         Ok(engine)
+    }
+
+    async fn refresh_active_network(&self) {
+        let detected = tokio::task::spawn_blocking(detect_active_network)
+            .await
+            .ok()
+            .flatten();
+        if let Some(net) = detected {
+            if let Ok(store) = self.storage.lock() {
+                if let Ok((id, effective_name)) = store.upsert_network(
+                    &net.network_key,
+                    &net.display_name,
+                    net.adapter_kind,
+                    net.gateway_mac.as_deref(),
+                ) {
+                    self.current_network_id.store(id, Ordering::Relaxed);
+                    if let Ok(mut name) = self.current_network_name.lock() {
+                        *name = Some(effective_name);
+                    }
+                }
+            }
+        }
+    }
+
+    fn spawn_network_watcher(self: &Arc<Self>) {
+        let engine = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(5));
+            while engine.running.load(Ordering::Relaxed) {
+                interval.tick().await;
+                engine.refresh_active_network().await;
+            }
+        });
     }
 
     #[must_use]
@@ -178,6 +219,11 @@ impl NetpaneEngine {
             incognito_enabled: self.incognito.load(Ordering::Relaxed),
             alerts_snoozed: self.alerts_snoozed.load(Ordering::Relaxed),
             connected_via_pipe,
+            current_network_name: self
+                .current_network_name
+                .lock()
+                .ok()
+                .and_then(|n| n.clone()),
             db_path: self.db_path.display().to_string(),
         }
     }
@@ -192,13 +238,20 @@ impl NetpaneEngine {
                 app_id,
                 protocol,
                 publisher,
+                network_filter,
             } => {
                 let Ok(guard) = self.storage.lock() else {
                     return IpcResponse::Error {
                         message: "Storage lock poisoned".to_string(),
                     };
                 };
-                match guard.query_graph_snapshot(&range, app_id, protocol, publisher.as_deref()) {
+                match guard.query_graph_snapshot(
+                    &range,
+                    app_id,
+                    protocol,
+                    publisher.as_deref(),
+                    network_filter.as_deref(),
+                ) {
                     Ok(snapshot) => IpcResponse::Graph(snapshot),
                     Err(e) => IpcResponse::Error {
                         message: e.to_string(),
@@ -209,34 +262,68 @@ impl NetpaneEngine {
                 range,
                 scope,
                 direction,
+                network_filter,
             } => {
                 let Ok(guard) = self.storage.lock() else {
                     return IpcResponse::Error {
                         message: "Storage lock poisoned".to_string(),
                     };
                 };
-                match guard.query_usage(&range, scope, direction) {
+                match guard.query_usage(&range, scope, direction, network_filter.as_deref()) {
                     Ok(usage) => IpcResponse::Usage(usage),
                     Err(e) => IpcResponse::Error {
                         message: e.to_string(),
                     },
                 }
             }
-            IpcRequest::ExportUsage { range, format } => {
+            IpcRequest::ExportUsage {
+                range,
+                format,
+                network_filter,
+            } => {
                 let Ok(guard) = self.storage.lock() else {
                     return IpcResponse::Error {
                         message: "Storage lock poisoned".to_string(),
                     };
                 };
                 let exported = match format {
-                    ExportFormat::Csv => guard.export_usage_csv(&range),
-                    ExportFormat::Json => guard.export_usage_json(&range),
+                    ExportFormat::Csv => guard.export_usage_csv(&range, network_filter.as_deref()),
+                    ExportFormat::Json => {
+                        guard.export_usage_json(&range, network_filter.as_deref())
+                    }
                 };
                 match exported {
                     Ok(content) => IpcResponse::ExportedData { format, content },
                     Err(e) => IpcResponse::Error {
                         message: e.to_string(),
                     },
+                }
+            }
+            IpcRequest::ListNetworks => {
+                let Ok(guard) = self.storage.lock() else {
+                    return IpcResponse::Error {
+                        message: "Storage lock poisoned".to_string(),
+                    };
+                };
+                let cur_id = self.current_network_id.load(Ordering::Relaxed);
+                match guard.list_networks(cur_id) {
+                    Ok(nets) => IpcResponse::Networks(nets),
+                    Err(e) => IpcResponse::Error {
+                        message: e.to_string(),
+                    },
+                }
+            }
+            IpcRequest::SetNetworkGroup {
+                network_id,
+                group_name,
+            } => {
+                let res = self.storage.lock().map_err(|e| e.to_string()).and_then(|s| {
+                    s.set_network_group(network_id, group_name.as_deref())
+                        .map_err(|e| e.to_string())
+                });
+                match res {
+                    Ok(()) => IpcResponse::Ack,
+                    Err(message) => IpcResponse::Error { message },
                 }
             }
             IpcRequest::ClearHistory => {
@@ -534,6 +621,7 @@ impl NetpaneEngine {
         let mut app_totals: HashMap<i64, AppUsageRow> = HashMap::new();
         let mut new_alerts = Vec::new();
         let is_incognito = self.incognito.load(Ordering::Relaxed);
+        let active_network_id = self.current_network_id.load(Ordering::Relaxed);
 
         if let Ok(mut store) = self.storage.lock() {
             for (key, (b_in, b_out)) in flows {
@@ -623,6 +711,7 @@ impl NetpaneEngine {
                     host_id,
                     protocol: key.protocol,
                     is_lan: key.is_lan,
+                    network_id: active_network_id,
                     bytes_in: b_in,
                     bytes_out: b_out,
                 });

@@ -18,9 +18,10 @@ A background rollup task compacts completed minutes from `traffic_1s` -> `traffi
 
 1. `apps` — `id`, `exe_path` (unique), `display_name`, `publisher`, `sha256`, `signature_status`, `icon_png`, `first_seen_at`, `last_seen_at`
 2. `hosts` — `id`, `ip_addr`, `hostname`, `is_lan`, `country_code`, `asn`, `first_seen_at`, `last_seen_at`
-3. `traffic_1s` / `traffic_1m` / `traffic_1h` — `bucket_ts`, `app_id`, `host_id`, `protocol`, `is_lan`, `bytes_in`, `bytes_out`
-4. `firewall_profiles` — `id`, `name`, `mode`, `is_active`
-5. `firewall_rules` — `id`, `profile_id`, `app_id`, `action`, `direction`, `created_at`
-6. `alerts` — `id`, `created_at`, `severity`, `kind`, `title`, `detail`, `app_id`, `host_id`, `is_read`
-7. `lan_devices` — `mac_addr` (PK), `ip_addr`, `hostname`, `vendor`, `custom_name`, `device_kind`, `first_seen_at`, `last_seen_at`, `is_online`
-8. `usage_quotas` — `id`, `name`, `limit_bytes`, `period`, `reset_day`, `warn_percent`, `enabled`
+3. `networks` — `id`, `network_key` (unique), `display_name`, `group_name`, `adapter_kind`, `gateway_mac`, `first_seen_at`, `last_seen_at` (lets users group Wi-Fi and Ethernet under one logical name like `"Home Network"`)
+4. `traffic_1s` / `traffic_1m` / `traffic_1h` — `bucket_ts`, `app_id`, `host_id`, `protocol`, `is_lan`, `network_id`, `bytes_in`, `bytes_out`
+5. `firewall_profiles` — `id`, `name`, `mode`, `is_active`
+6. `firewall_rules` — `id`, `profile_id`, `app_id`, `action`, `direction`, `created_at`
+7. `alerts` — `id`, `created_at`, `severity`, `kind`, `title`, `detail`, `app_id`, `host_id`, `is_read`
+8. `lan_devices` — `mac_addr` (PK), `ip_addr`, `hostname`, `vendor`, `custom_name`, `device_kind`, `first_seen_at`, `last_seen_at`, `is_online`
+9. `usage_quotas` — `id`, `name`, `limit_bytes`, `period`, `reset_day`, `warn_percent`, `enabled`

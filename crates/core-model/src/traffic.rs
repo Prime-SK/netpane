@@ -64,6 +64,28 @@ pub struct HostRecord {
     pub asn: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkAdapterKind {
+    Wifi,
+    Ethernet,
+    Cellular,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkRecord {
+    pub id: i64,
+    pub network_key: String,
+    pub display_name: String,
+    pub group_name: Option<String>,
+    pub effective_name: String,
+    pub adapter_kind: NetworkAdapterKind,
+    pub gateway_mac: Option<String>,
+    pub is_current: bool,
+    pub total_bytes: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrafficSample {
     pub bucket_ts: i64,
@@ -71,6 +93,7 @@ pub struct TrafficSample {
     pub host_id: i64,
     pub protocol: ProtocolKind,
     pub is_lan: bool,
+    pub network_id: i64,
     pub bytes_in: u64,
     pub bytes_out: u64,
 }

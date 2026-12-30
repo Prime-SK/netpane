@@ -1,7 +1,9 @@
 //! Local SQLite WAL persistence, real-time multi-resolution rollups (`1s` / `1m` / `1h`),
-//! firewall profiles & rules, bandwidth quotas, alert logging, and unlimited CSV/JSON export.
+//! per-network traffic tracking & grouping, firewall profiles/rules, bandwidth quotas,
+//! alert logging, and unlimited CSV/JSON export.
 
 mod firewall;
+mod networks;
 mod schema;
 
 use std::path::Path;
@@ -50,7 +52,7 @@ pub struct Storage {
 }
 
 impl Storage {
-    /// Opens or creates a persistent SQLite WAL database on disk.
+    /// Opens or creates a persistent SQLite WAL database on disk and applies migrations.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         if let Some(parent) = path.as_ref().parent() {
             if !parent.as_os_str().is_empty() {
@@ -67,7 +69,7 @@ impl Storage {
         Self::init(conn)
     }
 
-    fn init(conn: Connection) -> Result<Self> {
+    fn init(mut conn: Connection) -> Result<Self> {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
@@ -75,7 +77,33 @@ impl Storage {
              PRAGMA temp_store = MEMORY;
              PRAGMA busy_timeout = 5000;",
         )?;
-        conn.execute_batch(schema::SCHEMA_V1)?;
+
+        let existing_version: Option<i64> = conn
+            .query_row(
+                "SELECT CAST(value AS INTEGER) FROM schema_meta WHERE key = 'schema_version'",
+                [],
+                |row| row.get(0),
+            )
+            .ok();
+
+        match existing_version {
+            None => {
+                conn.execute_batch(schema::SCHEMA_BASE)?;
+            }
+            Some(v) if v < 2 => {
+                let tx = conn.transaction()?;
+                tx.execute_batch(schema::MIGRATE_V1_TO_V2)?;
+                tx.commit()?;
+            }
+            Some(_) => {
+                // Ensure default rows exist idempotently
+                conn.execute_batch(
+                    "INSERT OR IGNORE INTO networks (id, network_key, display_name, adapter_kind, first_seen_at, last_seen_at)
+                     VALUES (0, 'unknown', 'Unclassified / Earlier', 'other', 0, 0);",
+                )?;
+            }
+        }
+
         Ok(Self { conn })
     }
 
@@ -179,23 +207,23 @@ impl Storage {
         let tx = self.conn.transaction()?;
         {
             let mut stmt_1s = tx.prepare_cached(
-                "INSERT INTO traffic_1s (bucket_ts, app_id, host_id, protocol, is_lan, bytes_in, bytes_out)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                 ON CONFLICT(bucket_ts, app_id, host_id, protocol, is_lan) DO UPDATE SET
+                "INSERT INTO traffic_1s (bucket_ts, app_id, host_id, protocol, is_lan, network_id, bytes_in, bytes_out)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(bucket_ts, app_id, host_id, protocol, is_lan, network_id) DO UPDATE SET
                    bytes_in = traffic_1s.bytes_in + excluded.bytes_in,
                    bytes_out = traffic_1s.bytes_out + excluded.bytes_out",
             )?;
             let mut stmt_1m = tx.prepare_cached(
-                "INSERT INTO traffic_1m (bucket_ts, app_id, host_id, protocol, is_lan, bytes_in, bytes_out)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                 ON CONFLICT(bucket_ts, app_id, host_id, protocol, is_lan) DO UPDATE SET
+                "INSERT INTO traffic_1m (bucket_ts, app_id, host_id, protocol, is_lan, network_id, bytes_in, bytes_out)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(bucket_ts, app_id, host_id, protocol, is_lan, network_id) DO UPDATE SET
                    bytes_in = traffic_1m.bytes_in + excluded.bytes_in,
                    bytes_out = traffic_1m.bytes_out + excluded.bytes_out",
             )?;
             let mut stmt_1h = tx.prepare_cached(
-                "INSERT INTO traffic_1h (bucket_ts, app_id, host_id, protocol, is_lan, bytes_in, bytes_out)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                 ON CONFLICT(bucket_ts, app_id, host_id, protocol, is_lan) DO UPDATE SET
+                "INSERT INTO traffic_1h (bucket_ts, app_id, host_id, protocol, is_lan, network_id, bytes_in, bytes_out)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(bucket_ts, app_id, host_id, protocol, is_lan, network_id) DO UPDATE SET
                    bytes_in = traffic_1h.bytes_in + excluded.bytes_in,
                    bytes_out = traffic_1h.bytes_out + excluded.bytes_out",
             )?;
@@ -214,6 +242,7 @@ impl Storage {
                     sample.host_id,
                     proto,
                     is_lan,
+                    sample.network_id,
                     b_in,
                     b_out
                 ])?;
@@ -223,6 +252,7 @@ impl Storage {
                     sample.host_id,
                     proto,
                     is_lan,
+                    sample.network_id,
                     b_in,
                     b_out
                 ])?;
@@ -232,6 +262,7 @@ impl Storage {
                     sample.host_id,
                     proto,
                     is_lan,
+                    sample.network_id,
                     b_in,
                     b_out
                 ])?;
@@ -284,35 +315,40 @@ impl Storage {
         }
     }
 
-    /// Queries the Graph tab series + synchronized Apps, Hosts, Traffic Types, and Publishers.
+    /// Queries the Graph tab series + synchronized Apps, Hosts, Traffic Types, and Publishers,
+    /// optionally scoped to a specific network or custom network group.
     pub fn query_graph_snapshot(
         &self,
         range: &TimeRange,
         app_id: Option<i64>,
         protocol: Option<ProtocolKind>,
         publisher: Option<&str>,
+        network_filter: Option<&str>,
     ) -> Result<GraphSnapshot> {
         let (table, resolution) = Self::select_table(range);
         let proto_filter = match protocol {
             Some(p) => Some(protocol_to_str(p)?),
             None => None,
         };
+        let norm_net = network_filter.map(str::trim).filter(|s| !s.is_empty());
 
         let sql_points = format!(
             "SELECT t.bucket_ts, SUM(t.bytes_in), SUM(t.bytes_out)
              FROM {table} t
              JOIN apps a ON a.id = t.app_id
+             JOIN networks n ON n.id = t.network_id
              WHERE t.bucket_ts >= ?1 AND t.bucket_ts <= ?2
                AND (?3 IS NULL OR t.app_id = ?3)
                AND (?4 IS NULL OR t.protocol = ?4)
                AND (?5 IS NULL OR COALESCE(a.publisher, 'Unknown Publisher') = ?5)
+               AND (?6 IS NULL OR COALESCE(NULLIF(TRIM(n.group_name), ''), n.display_name) = ?6)
              GROUP BY t.bucket_ts
              ORDER BY t.bucket_ts ASC"
         );
         let mut stmt = self.conn.prepare(&sql_points)?;
         let points = stmt
             .query_map(
-                params![range.start_ts, range.end_ts, app_id, proto_filter, publisher],
+                params![range.start_ts, range.end_ts, app_id, proto_filter, publisher, norm_net],
                 |row| {
                     Ok(TrafficPoint {
                         ts: row.get(0)?,
@@ -326,7 +362,7 @@ impl Storage {
         let total_in = points.iter().map(|p| p.bytes_in).sum();
         let total_out = points.iter().map(|p| p.bytes_out).sum();
 
-        let usage = self.query_usage(range, NetworkScope::All, TrafficDirection::Both)?;
+        let usage = self.query_usage(range, NetworkScope::All, TrafficDirection::Both, norm_net)?;
 
         Ok(GraphSnapshot {
             range: range.clone(),
@@ -341,14 +377,17 @@ impl Storage {
         })
     }
 
-    /// Queries the Usage tab summary (LAN/WAN totals + ranked Apps, Hosts, Traffic Types, Publishers).
+    /// Queries the Usage tab summary (LAN/WAN totals + ranked Apps, Hosts, Traffic Types, Publishers),
+    /// optionally filtered to a single network or grouped network (e.g., `"Home Network"`).
     pub fn query_usage(
         &self,
         range: &TimeRange,
         scope: NetworkScope,
         direction: TrafficDirection,
+        network_filter: Option<&str>,
     ) -> Result<UsageSummary> {
         let (table, _) = Self::select_table(range);
+        let norm_net = network_filter.map(str::trim).filter(|s| !s.is_empty());
         let scope_clause = match scope {
             NetworkScope::All => "",
             NetworkScope::Wan => "AND t.is_lan = 0",
@@ -367,11 +406,13 @@ impl Storage {
                 COALESCE(SUM(CASE WHEN t.is_lan = 0 THEN t.bytes_in ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN t.is_lan = 0 THEN t.bytes_out ELSE 0 END), 0)
              FROM {table} t
-             WHERE t.bucket_ts >= ?1 AND t.bucket_ts <= ?2"
+             JOIN networks n ON n.id = t.network_id
+             WHERE t.bucket_ts >= ?1 AND t.bucket_ts <= ?2
+               AND (?3 IS NULL OR COALESCE(NULLIF(TRIM(n.group_name), ''), n.display_name) = ?3)"
         );
         let (lan_in, lan_out, wan_in, wan_out): (u64, u64, u64, u64) = self.conn.query_row(
             &totals_sql,
-            params![range.start_ts, range.end_ts],
+            params![range.start_ts, range.end_ts, norm_net],
             |row| {
                 Ok((
                     row.get::<_, i64>(0)?.max(0) as u64,
@@ -395,14 +436,17 @@ impl Storage {
              FROM {table} t
              JOIN apps a ON a.id = t.app_id
              JOIN hosts h ON h.id = t.host_id
-             WHERE t.bucket_ts >= ?1 AND t.bucket_ts <= ?2 {scope_clause}
+             JOIN networks n ON n.id = t.network_id
+             WHERE t.bucket_ts >= ?1 AND t.bucket_ts <= ?2
+               AND (?3 IS NULL OR COALESCE(NULLIF(TRIM(n.group_name), ''), n.display_name) = ?3)
+               {scope_clause}
              GROUP BY a.id
              ORDER BY {order_expr} DESC
              LIMIT 100"
         );
         let mut app_stmt = self.conn.prepare(&apps_sql)?;
         let apps = app_stmt
-            .query_map(params![range.start_ts, range.end_ts], |row| {
+            .query_map(params![range.start_ts, range.end_ts, norm_net], |row| {
                 let icon_blob: Option<Vec<u8>> = row.get(5)?;
                 Ok(AppUsageRow {
                     app_id: row.get(0)?,
@@ -430,14 +474,17 @@ impl Storage {
              FROM {table} t
              JOIN hosts h ON h.id = t.host_id
              JOIN apps a ON a.id = t.app_id
-             WHERE t.bucket_ts >= ?1 AND t.bucket_ts <= ?2 {scope_clause}
+             JOIN networks n ON n.id = t.network_id
+             WHERE t.bucket_ts >= ?1 AND t.bucket_ts <= ?2
+               AND (?3 IS NULL OR COALESCE(NULLIF(TRIM(n.group_name), ''), n.display_name) = ?3)
+               {scope_clause}
              GROUP BY host_label
              ORDER BY {order_expr} DESC
              LIMIT 150"
         );
         let mut host_stmt = self.conn.prepare(&hosts_sql)?;
         let hosts = host_stmt
-            .query_map(params![range.start_ts, range.end_ts], |row| {
+            .query_map(params![range.start_ts, range.end_ts, norm_net], |row| {
                 let icon_blob: Option<Vec<u8>> = row.get(6)?;
                 Ok(HostUsageRow {
                     host_id: row.get(0)?,
@@ -456,13 +503,16 @@ impl Storage {
         let proto_sql = format!(
             "SELECT t.protocol, SUM(t.bytes_in), SUM(t.bytes_out)
              FROM {table} t
-             WHERE t.bucket_ts >= ?1 AND t.bucket_ts <= ?2 {scope_clause}
+             JOIN networks n ON n.id = t.network_id
+             WHERE t.bucket_ts >= ?1 AND t.bucket_ts <= ?2
+               AND (?3 IS NULL OR COALESCE(NULLIF(TRIM(n.group_name), ''), n.display_name) = ?3)
+               {scope_clause}
              GROUP BY t.protocol
              ORDER BY {order_expr} DESC"
         );
         let mut proto_stmt = self.conn.prepare(&proto_sql)?;
         let protocols = proto_stmt
-            .query_map(params![range.start_ts, range.end_ts], |row| {
+            .query_map(params![range.start_ts, range.end_ts, norm_net], |row| {
                 let raw: String = row.get(0)?;
                 let kind: ProtocolKind =
                     serde_json::from_str(&format!("\"{raw}\"")).unwrap_or(ProtocolKind::Other);
@@ -483,14 +533,17 @@ impl Storage {
                     SUM(t.bytes_out)
              FROM {table} t
              JOIN apps a ON a.id = t.app_id
-             WHERE t.bucket_ts >= ?1 AND t.bucket_ts <= ?2 {scope_clause}
+             JOIN networks n ON n.id = t.network_id
+             WHERE t.bucket_ts >= ?1 AND t.bucket_ts <= ?2
+               AND (?3 IS NULL OR COALESCE(NULLIF(TRIM(n.group_name), ''), n.display_name) = ?3)
+               {scope_clause}
              GROUP BY pub_name
              ORDER BY {order_expr} DESC
              LIMIT 100"
         );
         let mut pub_stmt = self.conn.prepare(&pub_sql)?;
         let publishers = pub_stmt
-            .query_map(params![range.start_ts, range.end_ts], |row| {
+            .query_map(params![range.start_ts, range.end_ts, norm_net], |row| {
                 Ok(PublisherUsageRow {
                     publisher: row.get(0)?,
                     app_count: row.get::<_, i64>(1)?.max(0) as u32,
@@ -590,8 +643,12 @@ impl Storage {
     }
 
     /// Exports usage summary for `range` as RFC-4180 CSV (unlimited & free).
-    pub fn export_usage_csv(&self, range: &TimeRange) -> Result<String> {
-        let summary = self.query_usage(range, NetworkScope::All, TrafficDirection::Both)?;
+    pub fn export_usage_csv(
+        &self,
+        range: &TimeRange,
+        network_filter: Option<&str>,
+    ) -> Result<String> {
+        let summary = self.query_usage(range, NetworkScope::All, TrafficDirection::Both, network_filter)?;
         let mut out = String::from("category,name,extra,bytes_in,bytes_out,total_bytes\n");
         for app in &summary.apps {
             let pub_str = app.publisher.as_deref().unwrap_or("");
@@ -629,8 +686,12 @@ impl Storage {
     }
 
     /// Exports usage summary for `range` as pretty JSON.
-    pub fn export_usage_json(&self, range: &TimeRange) -> Result<String> {
-        let summary = self.query_usage(range, NetworkScope::All, TrafficDirection::Both)?;
+    pub fn export_usage_json(
+        &self,
+        range: &TimeRange,
+        network_filter: Option<&str>,
+    ) -> Result<String> {
+        let summary = self.query_usage(range, NetworkScope::All, TrafficDirection::Both, network_filter)?;
         Ok(serde_json::to_string_pretty(&summary)?)
     }
 }
@@ -660,7 +721,9 @@ fn csv_escape(field: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use netpane_core_model::{FirewallAction, FirewallMode, QuotaPeriod, UsageQuota};
+    use netpane_core_model::{
+        FirewallAction, FirewallMode, NetworkAdapterKind, QuotaPeriod, UsageQuota,
+    };
 
     #[derive(serde::Deserialize)]
     struct FixtureFile {
@@ -710,6 +773,7 @@ mod tests {
                 host_id,
                 protocol: item.protocol,
                 is_lan: item.is_lan,
+                network_id: 0,
                 bytes_in: item.bytes_in,
                 bytes_out: item.bytes_out,
             });
@@ -720,7 +784,7 @@ mod tests {
             start_ts: 1_767_038_390,
             end_ts: 1_767_038_420,
         };
-        let graph = store.query_graph_snapshot(&short_range, None, None, None)?;
+        let graph = store.query_graph_snapshot(&short_range, None, None, None, None)?;
         assert_eq!(graph.resolution, TimeResolution::Second);
         assert_eq!(graph.points.len(), 3);
         assert_eq!(graph.total_in, 192_400);
@@ -731,24 +795,123 @@ mod tests {
             start_ts: 1_767_038_000 - (40 * 86_400),
             end_ts: 1_767_038_500,
         };
-        let long_graph = store.query_graph_snapshot(&long_range, None, None, None)?;
+        let long_graph = store.query_graph_snapshot(&long_range, None, None, None, None)?;
         assert_eq!(long_graph.resolution, TimeResolution::Hour);
         assert_eq!(long_graph.total_in, 192_400);
 
-        let wan_only = store.query_usage(&short_range, NetworkScope::Wan, TrafficDirection::Both)?;
+        let wan_only =
+            store.query_usage(&short_range, NetworkScope::Wan, TrafficDirection::Both, None)?;
         assert_eq!(wan_only.total_in, 190_000);
         assert_eq!(wan_only.lan_in, 2_400);
         assert_eq!(wan_only.apps.len(), 2);
 
-        let csv = store.export_usage_csv(&short_range)?;
+        let csv = store.export_usage_csv(&short_range, None)?;
         assert!(csv.contains("Brave Browser"));
         assert!(csv.contains("storage.googleapis.com"));
 
         let report = store.run_maintenance(1_767_038_400 + (40 * 86_400))?;
         assert_eq!(report.pruned_1s, 3);
         assert_eq!(report.pruned_1m, 3);
-        let after_prune = store.query_graph_snapshot(&long_range, None, None, None)?;
+        let after_prune = store.query_graph_snapshot(&long_range, None, None, None, None)?;
         assert_eq!(after_prune.total_in, 192_400);
+        Ok(())
+    }
+
+    #[test]
+    fn filters_and_groups_wifi_and_ethernet_under_one_network_name() -> Result<()> {
+        let mut store = Storage::open_in_memory()?;
+        let (home_wifi, _) =
+            store.upsert_network("wifi:homewifi", "HomeWiFi", NetworkAdapterKind::Wifi, None)?;
+        let (home_eth, _) = store.upsert_network(
+            "ethernet:network 2",
+            "Network 2",
+            NetworkAdapterKind::Ethernet,
+            None,
+        )?;
+        let (hotspot, _) = store.upsert_network(
+            "wifi:pixel hotspot",
+            "Pixel Hotspot",
+            NetworkAdapterKind::Wifi,
+            None,
+        )?;
+
+        // Group Home Wi-Fi and Home Ethernet together under "Home Network"
+        store.set_network_group(home_wifi, Some("Home Network"))?;
+        store.set_network_group(home_eth, Some("Home Network"))?;
+
+        let app = store.upsert_app(
+            r"C:\Apps\brave.exe",
+            "Brave",
+            None,
+            None,
+            SignatureStatus::Verified,
+            None,
+        )?;
+        let host = store.upsert_host("1.1.1.1", Some("cloudflare.com"), false, Some("US"))?;
+
+        store.record_samples_batch(&[
+            TrafficSample {
+                bucket_ts: 1_767_000_010,
+                app_id: app.app_id,
+                host_id: host,
+                protocol: ProtocolKind::Https,
+                is_lan: false,
+                network_id: home_wifi,
+                bytes_in: 100_000,
+                bytes_out: 10_000,
+            },
+            TrafficSample {
+                bucket_ts: 1_767_000_020,
+                app_id: app.app_id,
+                host_id: host,
+                protocol: ProtocolKind::Https,
+                is_lan: false,
+                network_id: home_eth,
+                bytes_in: 250_000,
+                bytes_out: 25_000,
+            },
+            TrafficSample {
+                bucket_ts: 1_767_000_030,
+                app_id: app.app_id,
+                host_id: host,
+                protocol: ProtocolKind::Https,
+                is_lan: false,
+                network_id: hotspot,
+                bytes_in: 500_000,
+                bytes_out: 50_000,
+            },
+        ])?;
+
+        let range = TimeRange {
+            start_ts: 1_767_000_000,
+            end_ts: 1_767_000_100,
+        };
+
+        // Combined "Home Network" includes Wi-Fi + Ethernet (350 KB in), excludes Hotspot (500 KB)
+        let home_usage = store.query_usage(
+            &range,
+            NetworkScope::All,
+            TrafficDirection::Both,
+            Some("Home Network"),
+        )?;
+        assert_eq!(home_usage.total_in, 350_000);
+        assert_eq!(home_usage.total_out, 35_000);
+
+        let hotspot_usage = store.query_usage(
+            &range,
+            NetworkScope::All,
+            TrafficDirection::Both,
+            Some("Pixel Hotspot"),
+        )?;
+        assert_eq!(hotspot_usage.total_in, 500_000);
+
+        let all_usage = store.query_usage(&range, NetworkScope::All, TrafficDirection::Both, None)?;
+        assert_eq!(all_usage.total_in, 850_000);
+
+        let nets = store.list_networks(hotspot)?;
+        assert_eq!(nets.len(), 3);
+        assert!(nets[0].is_current);
+        assert_eq!(nets[0].display_name, "Pixel Hotspot");
         Ok(())
     }
 
@@ -772,7 +935,6 @@ mod tests {
         )?;
         assert!(app.is_new);
 
-        // Second upsert detects previous SHA-256 cleanly
         let app2 = store.upsert_app(
             r"C:\Apps\demo.exe",
             "Demo App",
@@ -793,7 +955,6 @@ mod tests {
         assert!(fw_apps[0].is_blocked);
         assert_eq!(fw_apps[0].signature_status, SignatureStatus::Verified);
 
-        // Quota persistence
         store.save_quota(&UsageQuota {
             id: 0,
             name: "Monthly ISP Cap".to_string(),

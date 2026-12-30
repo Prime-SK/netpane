@@ -12,21 +12,22 @@ use gpui::{
     MouseUpEvent, Pixels, Render, Window, WindowControlArea,
 };
 use netpane_core_model::{
-    CaptureMode, DaemonStatus, GraphSnapshot, IpcRequest, IpcResponse, NetworkAdapterKind,
-    NetworkRecord, NetworkScope, ProtocolKind, QuotaPeriod, QuotaStatus, TimeRange,
-    TrafficDirection, UsageSummary,
+    CaptureMode, DaemonStatus, FirewallSnapshot, GraphSnapshot, IpcRequest, IpcResponse,
+    NetworkAdapterKind, NetworkRecord, NetworkScope, PendingConnection, ProtocolKind, QuotaPeriod,
+    QuotaStatus, TimeRange, TrafficDirection, UsageSummary, VirusTotalReport,
 };
 
 use crate::assets::Icon;
 use crate::backend::{brand_logo_image, BackendClient, IconCache};
 use crate::calendar::{default_usage_selection, today_local, UsageDateSelection};
+use crate::firewall_view::FirewallFilter;
 use crate::flags::country_flag;
 use crate::format::format_bytes;
 use crate::graph_canvas::{
     time_scrubber_element, traffic_canvas_element, ScrubberPaintData, TrafficPaintData,
     SCRUBBER_TRACK_PAD,
 };
-use crate::text_input::{InputSubmit, SimpleInput};
+use crate::text_input::{InputChanged, InputSubmit, SimpleInput};
 use crate::theme::{elev_menu, AppTheme, Palette, UiFont};
 use crate::timeline_math::{build_epoch_aligned_series, compute_viewport_bounds, GraphSample};
 
@@ -189,6 +190,7 @@ pub enum OpenPopover {
     UsagePeriodMode,
     UsageScope,
     UsageDirection,
+    FirewallProfiles,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -232,21 +234,21 @@ pub struct NetpaneRoot {
 
     // Graph state (universal 60 FPS continuous timeline)
     sub_filter: SubFilter,
-    time_window: TimeWindow,
+    pub(crate) time_window: TimeWindow,
     scale_preset: ScalePreset,
     selected_app_id: Option<i64>,
     selected_protocol: Option<ProtocolKind>,
     selected_publisher: Option<String>,
     graph_snapshot: Option<GraphSnapshot>,
-    graph_samples: Vec<GraphSample>,
-    base_start_ts: f64,
-    base_end_ts: f64,
+    pub(crate) graph_samples: Vec<GraphSample>,
+    pub(crate) base_start_ts: f64,
+    pub(crate) base_end_ts: f64,
     start_frac: f32,
     end_frac: f32,
-    paused: bool,
-    paused_at_secs: Option<f64>,
+    pub(crate) paused: bool,
+    pub(crate) paused_at_secs: Option<f64>,
     smooth_peak: f64,
-    overview_peak: f64,
+    pub(crate) overview_peak: f64,
     selection_ts: Option<(f64, f64)>,
 
     // Interactive canvas bounds + pointer drag state
@@ -273,6 +275,18 @@ pub struct NetpaneRoot {
     pub(crate) quota_name_input: Entity<SimpleInput>,
     pub(crate) quota_limit_input: Entity<SimpleInput>,
     pub(crate) quota_warn_input: Entity<SimpleInput>,
+
+    // Firewall tab + Ask-to-Connect prompts + BYOK VirusTotal state
+    pub(crate) firewall_snapshot: Option<FirewallSnapshot>,
+    pub(crate) pending_prompts: Vec<PendingConnection>,
+    pub(crate) fw_filter: FirewallFilter,
+    pub(crate) fw_expanded_app: Option<i64>,
+    pub(crate) fw_show_inactive: bool,
+    pub(crate) fw_search_input: Entity<SimpleInput>,
+    pub(crate) fw_new_profile_input: Entity<SimpleInput>,
+    pub(crate) vt_api_key: String,
+    pub(crate) vt_results: HashMap<i64, VirusTotalReport>,
+    pub(crate) vt_loading_app: Option<i64>,
 }
 
 impl NetpaneRoot {
@@ -293,6 +307,11 @@ impl NetpaneRoot {
             cx.new(|cx| SimpleInput::new("Monthly ISP Cap", "Monthly ISP Cap", false, theme, cx));
         let quota_limit_input = cx.new(|cx| SimpleInput::new("500", "500", true, theme, cx));
         let quota_warn_input = cx.new(|cx| SimpleInput::new("80", "80", true, theme, cx));
+        let fw_search_input = cx.new(|cx| {
+            SimpleInput::new("Search apps, publishers, or hosts...", "", false, theme, cx)
+        });
+        let fw_new_profile_input =
+            cx.new(|cx| SimpleInput::new("New profile (e.g. Gaming)...", "", false, theme, cx));
 
         for inp in [&quota_name_input, &quota_limit_input, &quota_warn_input] {
             cx.subscribe(inp, |this, _, _: &InputSubmit, cx| {
@@ -302,6 +321,14 @@ impl NetpaneRoot {
             })
             .detach();
         }
+        cx.subscribe(&fw_search_input, |_, _, _: &InputChanged, cx| {
+            cx.notify();
+        })
+        .detach();
+        cx.subscribe(&fw_new_profile_input, |this, _, _: &InputSubmit, cx| {
+            this.create_firewall_profile(cx);
+        })
+        .detach();
 
         let app = Self {
             backend,
@@ -362,10 +389,21 @@ impl NetpaneRoot {
             quota_name_input,
             quota_limit_input,
             quota_warn_input,
+            firewall_snapshot: None,
+            pending_prompts: Vec::new(),
+            fw_filter: FirewallFilter::All,
+            fw_expanded_app: None,
+            fw_show_inactive: true,
+            fw_search_input,
+            fw_new_profile_input,
+            vt_api_key: String::new(),
+            vt_results: HashMap::new(),
+            vt_loading_app: None,
         };
 
         app.refresh_graph(cx);
         app.refresh_status_and_meta(cx);
+        app.refresh_pending_prompts(cx);
         app.spawn_poll_loops(cx);
         app
     }
@@ -395,6 +433,8 @@ impl NetpaneRoot {
             &self.quota_name_input,
             &self.quota_limit_input,
             &self.quota_warn_input,
+            &self.fw_search_input,
+            &self.fw_new_profile_input,
         ] {
             inp.update(cx, |i, cx| i.set_theme(theme, cx));
         }
@@ -407,6 +447,7 @@ impl NetpaneRoot {
         match self.active_tab {
             MainTab::Graph => self.refresh_graph(cx),
             MainTab::Usage => self.refresh_usage(cx),
+            MainTab::Firewall => self.refresh_firewall(cx),
             _ => {}
         }
     }
@@ -424,8 +465,17 @@ impl NetpaneRoot {
                         match state.active_tab {
                             MainTab::Graph => state.refresh_graph(cx),
                             MainTab::Usage if tick.is_multiple_of(2) => state.refresh_usage(cx),
+                            MainTab::Firewall => {
+                                state.refresh_graph(cx);
+                                if tick.is_multiple_of(2) {
+                                    state.refresh_firewall(cx);
+                                }
+                            }
                             _ => {}
                         }
+                    }
+                    if tick.is_multiple_of(2) {
+                        state.refresh_pending_prompts(cx);
                     }
                 });
                 if alive.is_err() {
@@ -448,7 +498,7 @@ impl NetpaneRoot {
         .detach();
     }
 
-    fn refresh_status_only(&self, cx: &mut Context<Self>) {
+    pub(crate) fn refresh_status_only(&self, cx: &mut Context<Self>) {
         let backend = self.backend.clone();
         cx.spawn(async move |this, cx| {
             let res = cx
@@ -1019,6 +1069,10 @@ impl NetpaneRoot {
                 match tab {
                     MainTab::Graph => this.refresh_graph(cx),
                     MainTab::Usage => this.refresh_usage(cx),
+                    MainTab::Firewall => {
+                        this.refresh_firewall(cx);
+                        this.refresh_graph(cx);
+                    }
                     _ => {}
                 }
                 cx.notify();
@@ -2267,6 +2321,20 @@ impl NetpaneRoot {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(self.render_usage_direction_card(p, is_dark, cx))
                 .into_any_element(),
+            OpenPopover::FirewallProfiles => div()
+                .absolute()
+                .top(px(106.0))
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(self.render_firewall_profiles_card(p, is_dark, cx)),
+                )
+                .into_any_element(),
         };
 
         let overlay = deferred(
@@ -2988,7 +3056,9 @@ impl Render for NetpaneRoot {
         let now = unix_now_secs();
 
         // Smooth Y-axis peak interpolation + focus-aware 60 FPS continuous wave loop
-        if !self.paused && self.active_tab == MainTab::Graph {
+        if !self.paused
+            && (self.active_tab == MainTab::Graph || self.active_tab == MainTab::Firewall)
+        {
             let desired = self.target_visible_peak();
             if self.scale_preset != ScalePreset::Auto {
                 self.smooth_peak = desired;
@@ -3020,11 +3090,9 @@ impl Render for NetpaneRoot {
         let body: AnyElement = match self.active_tab {
             MainTab::Graph => self.render_graph_tab(p, now, cx),
             MainTab::Usage => self.render_usage_tab(p, cx),
+            MainTab::Firewall => self.render_firewall_tab(p, now, cx),
             other => {
                 let stage_hint = match other {
-                    MainTab::Firewall => {
-                        "Stage 4: Hero wave, 3-way segmented mode switch, Profiles & Ask prompts"
-                    }
                     MainTab::Things => "Stage 5: Connected Network Details card & LAN device table",
                     MainTab::Alerts => "Stage 5: Grouped security alerts timeline & calm toasts",
                     _ => "",
@@ -3098,6 +3166,10 @@ impl Render for NetpaneRoot {
 
         if let Some(quota_modal) = self.render_quota_modal(p, self.theme.is_dark(), cx) {
             root = root.child(quota_modal);
+        }
+
+        if let Some(ask_stack) = self.render_ask_prompts(p, self.theme.is_dark(), cx) {
+            root = root.child(ask_stack);
         }
 
         if let Some((_, ref msg, is_err)) = self.toast {

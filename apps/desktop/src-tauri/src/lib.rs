@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use netpane_core_model::{
     AlertEvent, CaptureMode, DaemonStatus, ExportFormat, FirewallAction, FirewallMode,
-    FirewallSnapshot, GraphSnapshot, IpcRequest, IpcResponse, NetworkScope, ProtocolKind,
-    QuotaStatus, TimeRange, TrafficDirection, UsageQuota, UsageSummary,
+    FirewallSnapshot, GraphSnapshot, IpcRequest, IpcResponse, NetworkRecord, NetworkScope,
+    ProtocolKind, QuotaStatus, TimeRange, TrafficDirection, UsageQuota, UsageSummary,
 };
 use netpane_daemon::{default_db_path, ipc::try_pipe_request, NetpaneEngine};
 use tauri::{
@@ -109,6 +109,7 @@ async fn get_daemon_status(state: State<'_, DesktopState>) -> Result<DaemonStatu
             incognito_enabled: false,
             alerts_snoozed: false,
             connected_via_pipe: false,
+            current_network_name: None,
             db_path: default_db_path().display().to_string(),
         }),
     }
@@ -122,12 +123,14 @@ async fn query_graph(
     app_id: Option<i64>,
     protocol: Option<ProtocolKind>,
     publisher: Option<String>,
+    network_filter: Option<String>,
 ) -> Result<GraphSnapshot, String> {
     let req = IpcRequest::QueryGraph {
         range: TimeRange { start_ts, end_ts },
         app_id,
         protocol,
         publisher,
+        network_filter,
     };
     match state.dispatch(req).await? {
         IpcResponse::Graph(snapshot) => Ok(snapshot),
@@ -143,16 +146,46 @@ async fn query_usage(
     end_ts: i64,
     scope: NetworkScope,
     direction: TrafficDirection,
+    network_filter: Option<String>,
 ) -> Result<UsageSummary, String> {
     let req = IpcRequest::QueryUsage {
         range: TimeRange { start_ts, end_ts },
         scope,
         direction,
+        network_filter,
     };
     match state.dispatch(req).await? {
         IpcResponse::Usage(summary) => Ok(summary),
         IpcResponse::Error { message } => Err(message),
         _ => Err("Unexpected response for QueryUsage".to_string()),
+    }
+}
+
+#[tauri::command]
+async fn list_networks(state: State<'_, DesktopState>) -> Result<Vec<NetworkRecord>, String> {
+    match state.dispatch(IpcRequest::ListNetworks).await? {
+        IpcResponse::Networks(nets) => Ok(nets),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected response for ListNetworks".to_string()),
+    }
+}
+
+#[tauri::command]
+async fn set_network_group(
+    state: State<'_, DesktopState>,
+    network_id: i64,
+    group_name: Option<String>,
+) -> Result<(), String> {
+    match state
+        .dispatch(IpcRequest::SetNetworkGroup {
+            network_id,
+            group_name,
+        })
+        .await?
+    {
+        IpcResponse::Ack => Ok(()),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected response for SetNetworkGroup".to_string()),
     }
 }
 
@@ -320,11 +353,13 @@ async fn export_usage(
     start_ts: i64,
     end_ts: i64,
     format: ExportFormat,
+    network_filter: Option<String>,
 ) -> Result<String, String> {
     match state
         .dispatch(IpcRequest::ExportUsage {
             range: TimeRange { start_ts, end_ts },
             format,
+            network_filter,
         })
         .await?
     {
@@ -506,6 +541,8 @@ pub fn run() {
             get_daemon_status,
             query_graph,
             query_usage,
+            list_networks,
+            set_network_group,
             list_firewall_state,
             set_firewall_enabled,
             set_firewall_mode,

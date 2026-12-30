@@ -15,6 +15,7 @@ import {
   Network,
   PictureInPicture2,
   PieChart,
+  Settings,
   Square,
   Sun,
   Trash2,
@@ -63,12 +64,14 @@ import {
   setIncognitoApi,
   setMinimizeToTrayApi,
   setNetworkGroupApi,
+  setThreatGuardEnabledApi,
   switchFirewallProfileApi,
   toggleMiniGraphApi,
   TrafficDirection,
   updateLanDeviceApi,
   UsageQuota,
   UsageSummary,
+  vacuumDatabaseApi,
 } from "./api/netpaneApi";
 import {
   createInitialSeries,
@@ -87,6 +90,7 @@ import { AlertsView } from "./components/AlertsView";
 import { AlertToastStack } from "./components/AlertToastStack";
 import { AskPromptStack } from "./components/AskPromptStack";
 import { QuotaModal } from "./components/QuotaModal";
+import { SettingsModal } from "./components/SettingsModal";
 import { NetworkPicker } from "./components/NetworkPicker";
 import {
   createDefaultUsageSelection,
@@ -262,7 +266,16 @@ export function App() {
   const [incognito, setIncognito] = useState(false);
   const [alertsSnoozed, setAlertsSnoozed] = useState(false);
   const [minimizeToTray, setMinimizeToTray] = useState(false);
+  const [threatGuardEnabled, setThreatGuardEnabled] = useState(true);
+  const [showHardware, setShowHardware] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem("netpane_show_hw") === "1";
+    } catch {
+      return false;
+    }
+  });
   const [quotaModalOpen, setQuotaModalOpen] = useState(false);
+  const [settingsModalOpen, setSettingsModalOpen] = useState(false);
   const [paused, setPaused] = useState(false);
   const [vtApiKey, setVtApiKey] = useState<string>(() => {
     try {
@@ -361,6 +374,7 @@ export function App() {
         setDaemonStatus(status);
         setIncognito(status.incognito_enabled);
         setAlertsSnoozed(status.alerts_snoozed);
+        setThreatGuardEnabled(status.threat_guard_enabled);
       }
       if (graph) setGraphSnap(graph);
       if (usage) setUsageSnap(usage);
@@ -542,6 +556,38 @@ export function App() {
     const next = !minimizeToTray;
     setMinimizeToTray(next);
     await setMinimizeToTrayApi(next);
+  };
+
+  const handleToggleThreatGuard = async () => {
+    const next = !threatGuardEnabled;
+    setThreatGuardEnabled(next);
+    await setThreatGuardEnabledApi(next);
+  };
+
+  const handleToggleHardware = () => {
+    setShowHardware((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem("netpane_show_hw", next ? "1" : "0");
+      } catch {
+        // Ignore storage errors
+      }
+      return next;
+    });
+  };
+
+  const handleSaveVtApiKey = (key: string) => {
+    setVtApiKey(key);
+    try {
+      window.localStorage.setItem("netpane_vt_api_key", key);
+    } catch {
+      // Ignore storage errors
+    }
+  };
+
+  const handleVacuumDb = async () => {
+    await vacuumDatabaseApi();
+    await refreshBackend();
   };
 
   const handleClearHistory = async () => {
@@ -780,6 +826,18 @@ export function App() {
 
               <div className="menu-divider" />
 
+              <button
+                type="button"
+                onClick={() => {
+                  setMenuOpen(false);
+                  setSettingsModalOpen(true);
+                }}
+              >
+                <span className="menu-left">
+                  <Settings size={14} />
+                  Settings
+                </span>
+              </button>
               <button type="button" onClick={() => void handleClearHistory()}>
                 <span className="menu-left">
                   <Trash2 size={14} />
@@ -1116,6 +1174,12 @@ export function App() {
               }
               topHostCountry={activeHosts[0]?.country_code ?? null}
               topHostIsLan={activeHosts[0]?.is_lan ?? false}
+              showHardware={showHardware}
+              cpuPercent={daemonStatus?.cpu_percent ?? 0}
+              ramPercent={daemonStatus?.ram_percent ?? 0}
+              ramUsedMb={daemonStatus?.ram_used_mb ?? 0}
+              ramTotalMb={daemonStatus?.ram_total_mb ?? 0}
+              onToggleHardware={handleToggleHardware}
               isZoomed={isZoomed}
               onResetZoom={() => setScrubRange([0, 1])}
             />
@@ -1173,21 +1237,7 @@ export function App() {
             onCreateProfile={(name, mode) => void handleCreateProfile(name, mode)}
             onToggleAppRule={(appId, action) => void handleToggleAppRule(appId, action)}
             onCheckVirusTotal={(appId) => checkVirusTotalApi(appId, vtApiKey)}
-            onOpenSettings={() => {
-              const entered = window.prompt(
-                "Enter your personal VirusTotal API key (saved locally, only used when you click Check):",
-                vtApiKey,
-              );
-              if (entered !== null) {
-                const clean = entered.trim();
-                setVtApiKey(clean);
-                try {
-                  window.localStorage.setItem("netpane_vt_api_key", clean);
-                } catch {
-                  // Ignore storage errors
-                }
-              }
-            }}
+            onOpenSettings={() => setSettingsModalOpen(true)}
           />
         )}
 
@@ -1235,6 +1285,29 @@ export function App() {
           status={quotaStatus}
           onClose={() => setQuotaModalOpen(false)}
           onSave={(q) => void handleSaveQuota(q)}
+        />
+      )}
+
+      {settingsModalOpen && (
+        <SettingsModal
+          daemonStatus={daemonStatus}
+          theme={theme}
+          minimizeToTray={minimizeToTray}
+          showHardware={showHardware}
+          incognito={incognito}
+          alertsSnoozed={alertsSnoozed}
+          threatGuardEnabled={threatGuardEnabled}
+          vtApiKey={vtApiKey}
+          onClose={() => setSettingsModalOpen(false)}
+          onToggleTheme={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
+          onToggleMinimizeToTray={() => void handleToggleTrayClose()}
+          onToggleShowHardware={handleToggleHardware}
+          onToggleIncognito={() => void handleToggleIncognito()}
+          onToggleSnooze={() => void handleToggleSnooze()}
+          onToggleThreatGuard={() => void handleToggleThreatGuard()}
+          onSaveVtApiKey={handleSaveVtApiKey}
+          onVacuumDb={handleVacuumDb}
+          onClearHistory={handleClearHistory}
         />
       )}
     </div>

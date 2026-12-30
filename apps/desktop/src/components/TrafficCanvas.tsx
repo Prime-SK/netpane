@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Pause, Play, Radio } from "lucide-react";
+import { Cpu, Pause, Play, Radio } from "lucide-react";
 import { formatBytes, formatClock, GraphSample } from "../data/previewData";
 import { CountryFlag } from "./CountryFlag";
 import {
@@ -22,6 +22,12 @@ interface TrafficCanvasProps {
   topHostLabel: string;
   topHostCountry?: string | null;
   topHostIsLan?: boolean;
+  showHardware?: boolean;
+  cpuPercent?: number;
+  ramPercent?: number;
+  ramUsedMb?: number;
+  ramTotalMb?: number;
+  onToggleHardware?: () => void;
   isZoomed: boolean;
   onResetZoom: () => void;
 }
@@ -47,6 +53,12 @@ export function TrafficCanvas({
   topHostLabel,
   topHostCountry,
   topHostIsLan,
+  showHardware,
+  cpuPercent,
+  ramPercent,
+  ramUsedMb,
+  ramTotalMb,
+  onToggleHardware,
   isZoomed,
   onResetZoom,
 }: TrafficCanvasProps) {
@@ -294,6 +306,31 @@ export function TrafficCanvas({
           </select>
 
           <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+            {showHardware && (
+              <span
+                className="hw-pill tabular"
+                title={
+                  ramTotalMb
+                    ? `RAM: ${(ramUsedMb ?? 0) / 1024 >= 1 ? `${((ramUsedMb ?? 0) / 1024).toFixed(1)} GB` : `${ramUsedMb ?? 0} MB`} / ${(ramTotalMb / 1024).toFixed(1)} GB`
+                    : "Live CPU & RAM activity"
+                }
+              >
+                <Cpu size={11} />
+                <span>CPU {cpuPercent ?? 0}%</span>
+                <span className="hw-dot">•</span>
+                <span>RAM {ramPercent ?? 0}%</span>
+              </span>
+            )}
+            {onToggleHardware && (
+              <button
+                type="button"
+                className={`pause-btn ${showHardware ? "active-hw" : ""}`}
+                onClick={onToggleHardware}
+                title={showHardware ? "Hide CPU/RAM strip" : "Show live CPU/RAM strip"}
+              >
+                <Cpu size={13} />
+              </button>
+            )}
             {isZoomed && (
               <button
                 type="button"

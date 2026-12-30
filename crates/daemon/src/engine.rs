@@ -13,13 +13,14 @@ use netpane_core_model::{
     FirewallSnapshot, IpcRequest, IpcResponse, ProtocolKind, TrafficSample, TrafficTick,
 };
 use netpane_detector::{
-    BandwidthQuotaDetector, BinaryChangeDetector, FirstAccessDetector, SystemIntegrityDetector,
+    BandwidthQuotaDetector, BinaryChangeDetector, FirstAccessDetector, LanScanObservation,
+    LanSecurityDetector, SystemIntegrityDetector,
 };
 use netpane_geoip::OfflineGeoResolver;
 use netpane_platform_traits::{RawTrafficEvent, TrafficCollector};
 use netpane_platform_windows::{
-    detect_active_network, snapshot_system_integrity, DnsCache, NativeWfpController,
-    WindowsEtwCollector, WindowsProcessInspector,
+    detect_active_network, scan_local_network, snapshot_system_integrity, DnsCache,
+    NativeWfpController, WindowsEtwCollector, WindowsProcessInspector,
 };
 use netpane_storage::Storage;
 use tokio::sync::{broadcast, mpsc};
@@ -46,12 +47,14 @@ pub struct NetpaneEngine {
     binary_change: Arc<Mutex<BinaryChangeDetector>>,
     integrity: Arc<Mutex<SystemIntegrityDetector>>,
     quota_det: Arc<Mutex<BandwidthQuotaDetector>>,
+    lan_security: Arc<Mutex<LanSecurityDetector>>,
     incognito: Arc<AtomicBool>,
     alerts_snoozed: Arc<AtomicBool>,
     firewall_enabled: Arc<AtomicBool>,
     wfp_enforced: Arc<AtomicBool>,
     current_network_id: Arc<AtomicI64>,
     current_network_name: Arc<Mutex<Option<String>>>,
+    current_network_is_wifi: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
     started_at: Instant,
     events_tx: broadcast::Sender<DaemonEvent>,
@@ -80,6 +83,8 @@ impl NetpaneEngine {
         let binary_change = Arc::new(Mutex::new(BinaryChangeDetector::default()));
         let integrity = Arc::new(Mutex::new(SystemIntegrityDetector::default()));
         let quota_det = Arc::new(Mutex::new(BandwidthQuotaDetector::default()));
+        let known_macs = storage.list_known_lan_macs().unwrap_or_default();
+        let lan_security = Arc::new(Mutex::new(LanSecurityDetector::with_known_macs(known_macs)));
         let (events_tx, _) = broadcast::channel(128);
 
         let engine = Arc::new(Self {
@@ -94,12 +99,14 @@ impl NetpaneEngine {
             binary_change,
             integrity,
             quota_det,
+            lan_security,
             incognito: Arc::new(AtomicBool::new(false)),
             alerts_snoozed: Arc::new(AtomicBool::new(false)),
             firewall_enabled: Arc::new(AtomicBool::new(true)),
             wfp_enforced: Arc::new(AtomicBool::new(false)),
             current_network_id: Arc::new(AtomicI64::new(0)),
             current_network_name: Arc::new(Mutex::new(None)),
+            current_network_is_wifi: Arc::new(AtomicBool::new(false)),
             running: Arc::new(AtomicBool::new(true)),
             started_at: Instant::now(),
             events_tx,
@@ -123,6 +130,7 @@ impl NetpaneEngine {
         engine.spawn_aggregator(raw_rx);
         engine.spawn_security_watcher();
         engine.spawn_network_watcher();
+        engine.spawn_lan_watcher();
         Ok(engine)
     }
 
@@ -132,6 +140,12 @@ impl NetpaneEngine {
             .ok()
             .flatten();
         if let Some(net) = detected {
+            let is_wifi = matches!(
+                net.adapter_kind,
+                netpane_core_model::NetworkAdapterKind::Wifi
+            );
+            self.current_network_is_wifi
+                .store(is_wifi, Ordering::Relaxed);
             if let Ok(store) = self.storage.lock() {
                 if let Ok((id, effective_name)) = store.upsert_network(
                     &net.network_key,
@@ -146,6 +160,66 @@ impl NetpaneEngine {
                 }
             }
         }
+    }
+
+    fn run_lan_scan_sync(&self, active_sweep: bool) -> Vec<netpane_core_model::LanDevice> {
+        let result = scan_local_network(active_sweep);
+        let net_name = self
+            .current_network_name
+            .lock()
+            .ok()
+            .and_then(|n| n.clone());
+        let is_wifi = self.current_network_is_wifi.load(Ordering::Relaxed);
+
+        let obs = LanScanObservation {
+            network_key: None,
+            network_name: net_name,
+            is_wifi,
+            gateway_ip: result.gateway_ip.clone(),
+            gateway_mac: result.gateway_mac.clone(),
+            devices: result.devices.clone(),
+        };
+
+        let mut raised = Vec::new();
+        if !self.incognito.load(Ordering::Relaxed) {
+            if let Ok(mut det) = self.lan_security.lock() {
+                raised.extend(det.evaluate(&obs));
+            }
+        }
+
+        if let Ok(mut store) = self.storage.lock() {
+            if !result.devices.is_empty() {
+                let _ = store.upsert_lan_scan(&result.devices);
+            }
+            for mut alert in raised {
+                if let Ok(id) = store.insert_alert(&alert) {
+                    alert.id = id;
+                    let _ = self.events_tx.send(DaemonEvent::AlertRaised(alert));
+                }
+            }
+            return store.list_lan_devices().unwrap_or(result.devices);
+        }
+
+        result.devices
+    }
+
+    fn spawn_lan_watcher(self: &Arc<Self>) {
+        let engine = Arc::clone(self);
+        tokio::spawn(async move {
+            // Quick passive ARP read on startup, then periodic refresh every 45s
+            let mut interval = tokio::time::interval(Duration::from_secs(45));
+            let mut first = true;
+            while engine.running.load(Ordering::Relaxed) {
+                interval.tick().await;
+                let eng = Arc::clone(&engine);
+                let sweep = !first;
+                first = false;
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = eng.run_lan_scan_sync(sweep);
+                })
+                .await;
+            }
+        });
     }
 
     fn spawn_network_watcher(self: &Arc<Self>) {
@@ -541,7 +615,45 @@ impl NetpaneEngine {
                     Err(message) => IpcResponse::Error { message },
                 }
             }
-            IpcRequest::ListLanDevices => IpcResponse::LanDevices(Vec::new()),
+            IpcRequest::ListLanDevices => {
+                let Ok(guard) = self.storage.lock() else {
+                    return IpcResponse::Error {
+                        message: "Storage lock poisoned".to_string(),
+                    };
+                };
+                match guard.list_lan_devices() {
+                    Ok(devices) => IpcResponse::LanDevices(devices),
+                    Err(e) => IpcResponse::Error {
+                        message: e.to_string(),
+                    },
+                }
+            }
+            IpcRequest::ScanLanNow => {
+                let devices = self.run_lan_scan_sync(true);
+                IpcResponse::LanDevices(devices)
+            }
+            IpcRequest::UpdateLanDevice {
+                mac_addr,
+                custom_name,
+                device_kind,
+            } => {
+                let res = self
+                    .storage
+                    .lock()
+                    .map_err(|e| e.to_string())
+                    .and_then(|s| {
+                        s.update_lan_device_label(
+                            &mac_addr,
+                            custom_name.as_deref(),
+                            device_kind.as_deref(),
+                        )
+                        .map_err(|e| e.to_string())
+                    });
+                match res {
+                    Ok(()) => IpcResponse::Ack,
+                    Err(message) => IpcResponse::Error { message },
+                }
+            }
         }
     }
 

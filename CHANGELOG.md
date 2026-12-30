@@ -14,3 +14,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Real-time multi-resolution SQLite WAL storage (`traffic_1s` / `traffic_1m` / `traffic_1h` rollups), persistent alerts log, unlimited CSV/JSON export, and deterministic replay fixture tests.
   - Reusable `NetpaneEngine`, Windows Named Pipe IPC server/client (`\\.\pipe\netpane-daemon-v1`), and automatic embedded-engine fallback inside the Tauri v2 desktop app.
   - Live-wired Desktop **Graph** (smooth Canvas waves, click-and-drag range selection, Time Machine history scrubber, `All / Apps / Traffic / Publishers` filters) and **Usage** (donut ring, LAN vs. WAN split bars, scope/direction filters, CSV/JSON export) views.
+- **Phase 2:**
+  - Native user-mode Windows Filtering Platform (**WFP**) firewall engine (`NativeWfpController`) using dynamic BFE sessions, dedicated Netpane sublayer, per-app outbound/inbound blocking (`Click to Block`), custom **Firewall Profiles**, **Lockdown Mode** kill-switch, and built-in loopback/self-protection guards.
+  - Offline Windows Authenticode digital signature checks (`WinVerifyTrust`) and 15-second system integrity watcher (`hosts` file SHA-256, active DNS servers, Windows Internet Proxy).
+  - Local security detectors: binary SHA-256 modification, hosts/DNS/proxy tampering, and configurable ISP bandwidth data cap alerts (`QuotaModal`).
+  - Redesigned **Firewall** tab (live wave hero banner, custom profile creator, one-click flame toggles, expandable hosts, verified badges) and grouped **Alerts** tab (`Important` / `Logs` / `All`, day-grouped cards, quiet bottom-right toasts, Snooze toggle).
+  - Always-on-top translucent **Floating Mini Viewer** window (`?view=mini`) and upgraded System Tray menu (`Open`, `Mini Viewer`, `Lockdown`, `Incognito`, `Close to Tray`, `Quit`).

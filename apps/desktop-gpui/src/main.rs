@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod alerts_view;
 mod app;
 mod assets;
 mod backend;
@@ -12,6 +13,7 @@ mod helpers;
 mod mini_window;
 mod text_input;
 mod theme;
+mod things_view;
 mod timeline_math;
 mod tray;
 mod usage_view;

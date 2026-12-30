@@ -33,6 +33,7 @@ import {
   fetchDaemonStatus,
   fetchFirewallState,
   fetchGraphSnapshot,
+  fetchNetworks,
   fetchQuotaStatus,
   fetchUsageSummary,
   FirewallAction,
@@ -42,6 +43,7 @@ import {
   hideMainWindowApi,
   isTauriRuntime,
   markAlertsReadApi,
+  NetworkRecord,
   NetworkScope,
   quitAppApi,
   QuotaStatus,
@@ -52,6 +54,7 @@ import {
   setFirewallModeApi,
   setIncognitoApi,
   setMinimizeToTrayApi,
+  setNetworkGroupApi,
   switchFirewallProfileApi,
   toggleMiniGraphApi,
   TrafficDirection,
@@ -74,6 +77,13 @@ import { FirewallView } from "./components/FirewallView";
 import { AlertsView } from "./components/AlertsView";
 import { AlertToastStack } from "./components/AlertToastStack";
 import { QuotaModal } from "./components/QuotaModal";
+import { NetworkPicker } from "./components/NetworkPicker";
+import {
+  createDefaultUsageSelection,
+  resolveUsageTimeRange,
+  UsageCalendarBar,
+  UsageDateSelection,
+} from "./components/UsageCalendarBar";
 import { ThingsView } from "./components/StubTabs";
 
 type MainTab = "graph" | "usage" | "things" | "firewall" | "alerts";
@@ -180,6 +190,42 @@ const FALLBACK_FIREWALL: FirewallSnapshot = {
   })),
 };
 
+const FALLBACK_NETWORKS: NetworkRecord[] = [
+  {
+    id: 1,
+    network_key: "wifi:HomeWiFi_5G",
+    display_name: "HomeWiFi_5G",
+    group_name: "Home Network",
+    effective_name: "Home Network",
+    adapter_kind: "wifi",
+    gateway_mac: null,
+    is_current: true,
+    total_bytes: 1_840_000_000,
+  },
+  {
+    id: 2,
+    network_key: "ethernet:Network 2",
+    display_name: "Network 2",
+    group_name: "Home Network",
+    effective_name: "Home Network",
+    adapter_kind: "ethernet",
+    gateway_mac: null,
+    is_current: false,
+    total_bytes: 920_000_000,
+  },
+  {
+    id: 3,
+    network_key: "wifi:Mobile Hotspot",
+    display_name: "Mobile Hotspot",
+    group_name: null,
+    effective_name: "Mobile Hotspot",
+    adapter_kind: "wifi",
+    gateway_mac: null,
+    is_current: false,
+    total_bytes: 145_000_000,
+  },
+];
+
 const FALLBACK_ALERTS: AlertRecord[] = [
   {
     id: 1,
@@ -215,6 +261,11 @@ export function App() {
 
   const [usageScope, setUsageScope] = useState<NetworkScope>("all");
   const [usageDirection, setUsageDirection] = useState<TrafficDirection>("both");
+  const [usageSelection, setUsageSelection] = useState<UsageDateSelection>(() =>
+    createDefaultUsageSelection(),
+  );
+  const [selectedNetwork, setSelectedNetwork] = useState<string | null>(null);
+  const [networks, setNetworks] = useState<NetworkRecord[]>(inTauri ? [] : FALLBACK_NETWORKS);
 
   const [daemonStatus, setDaemonStatus] = useState<DaemonStatus | null>(null);
   const [graphSnap, setGraphSnap] = useState<GraphSnapshot | null>(null);
@@ -243,12 +294,10 @@ export function App() {
   const refreshBackend = useCallback(async () => {
     if (!inTauri) return;
     const { startTs, endTs } = computeBaseRange();
-    const span = endTs - startTs;
-    const queryStart = Math.round(startTs + scrubRange[0] * span);
-    const queryEnd = Math.round(startTs + scrubRange[1] * span);
+    const { startTs: usageStart, endTs: usageEnd } = resolveUsageTimeRange(usageSelection);
 
     try {
-      const [status, graph, usage, fw, dbAlerts, qStatus] = await Promise.all([
+      const [status, graph, usage, fw, dbAlerts, qStatus, netList] = await Promise.all([
         fetchDaemonStatus(),
         fetchGraphSnapshot({
           startTs,
@@ -256,16 +305,19 @@ export function App() {
           appId: selectedAppId,
           protocol: selectedProtocol,
           publisher: selectedPublisher,
+          networkFilter: selectedNetwork,
         }),
         fetchUsageSummary({
-          startTs: queryStart,
-          endTs: queryEnd,
+          startTs: usageStart,
+          endTs: usageEnd,
           scope: usageScope,
           direction: usageDirection,
+          networkFilter: selectedNetwork,
         }),
         fetchFirewallState(),
         fetchAlerts(200),
         fetchQuotaStatus(),
+        fetchNetworks(),
       ]);
 
       if (status) {
@@ -277,6 +329,7 @@ export function App() {
       if (usage) setUsageSnap(usage);
       if (fw) setFirewallSnap(fw);
       if (qStatus) setQuotaStatus(qStatus);
+      if (netList) setNetworks(netList);
 
       if (dbAlerts) {
         setAlerts(dbAlerts);
@@ -302,7 +355,8 @@ export function App() {
   }, [
     inTauri,
     computeBaseRange,
-    scrubRange,
+    usageSelection,
+    selectedNetwork,
     selectedAppId,
     selectedProtocol,
     selectedPublisher,
@@ -459,17 +513,40 @@ export function App() {
   };
 
   const handleExport = async (format: ExportFormat) => {
-    const data = await exportUsageApi(startTs, endTs, format);
+    const { startTs: uStart, endTs: uEnd } = resolveUsageTimeRange(usageSelection);
+    const data = await exportUsageApi(uStart, uEnd, format, selectedNetwork);
+    const suffix = selectedNetwork
+      ? `-${selectedNetwork.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`
+      : "";
     if (data !== null) {
       triggerDownload(
-        `netpane-usage.${format}`,
+        `netpane-usage${suffix}.${format}`,
         data,
         format === "csv" ? "text/csv;charset=utf-8" : "application/json",
       );
       return;
     }
     const fallback = JSON.stringify({ apps: activeApps, hosts: activeHosts }, null, 2);
-    triggerDownload(`netpane-usage.${format}`, fallback, "application/json");
+    triggerDownload(`netpane-usage${suffix}.${format}`, fallback, "application/json");
+  };
+
+  const handleSetNetworkGroup = async (networkId: number, groupName: string | null) => {
+    if (!inTauri) {
+      setNetworks((prev) =>
+        prev.map((n) =>
+          n.id === networkId
+            ? {
+                ...n,
+                group_name: groupName,
+                effective_name: groupName ?? n.display_name,
+              }
+            : n,
+        ),
+      );
+      return;
+    }
+    await setNetworkGroupApi(networkId, groupName);
+    await refreshBackend();
   };
 
   const handleFirewallToggleEnabled = async (enabled: boolean) => {
@@ -744,26 +821,36 @@ export function App() {
         </div>
       </header>
 
-      {(tab === "graph" || tab === "usage") && (
+      {tab === "graph" && (
         <div className="subbar">
-          <div className="pill-group">
-            {(["all", "apps", "traffic", "publishers"] as SubFilter[]).map((key) => (
-              <button
-                key={key}
-                type="button"
-                className={`pill-btn ${subFilter === key ? "active" : ""}`}
-                onClick={() => {
-                  setSubFilter(key);
-                  if (key === "all") {
-                    setSelectedAppId(null);
-                    setSelectedProtocol(null);
-                    setSelectedPublisher(null);
-                  }
-                }}
-              >
-                {key.charAt(0).toUpperCase() + key.slice(1)}
-              </button>
-            ))}
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <div className="pill-group">
+              {(["all", "apps", "traffic", "publishers"] as SubFilter[]).map((key) => (
+                <button
+                  key={key}
+                  type="button"
+                  className={`pill-btn ${subFilter === key ? "active" : ""}`}
+                  onClick={() => {
+                    setSubFilter(key);
+                    if (key === "all") {
+                      setSelectedAppId(null);
+                      setSelectedProtocol(null);
+                      setSelectedPublisher(null);
+                    }
+                  }}
+                >
+                  {key.charAt(0).toUpperCase() + key.slice(1)}
+                </button>
+              ))}
+            </div>
+            <div className="subbar-sep" />
+            <NetworkPicker
+              networks={networks}
+              selectedNetwork={selectedNetwork}
+              currentNetworkName={daemonStatus?.current_network_name ?? null}
+              onSelectNetwork={setSelectedNetwork}
+              onSetNetworkGroup={handleSetNetworkGroup}
+            />
           </div>
 
           <div className="pill-group">
@@ -791,6 +878,18 @@ export function App() {
             ))}
           </div>
         </div>
+      )}
+
+      {tab === "usage" && (
+        <UsageCalendarBar
+          selection={usageSelection}
+          onChange={setUsageSelection}
+          networks={networks}
+          selectedNetwork={selectedNetwork}
+          currentNetworkName={daemonStatus?.current_network_name ?? null}
+          onSelectNetwork={setSelectedNetwork}
+          onSetNetworkGroup={handleSetNetworkGroup}
+        />
       )}
 
       <main className="main-content">
@@ -969,7 +1068,7 @@ export function App() {
           />
         )}
 
-        {(tab === "graph" || tab === "usage") && (
+        {tab === "graph" && (
           <TimeScrubber
             samples={overviewSamples}
             bucketSecs={bucketSecs}
@@ -987,6 +1086,11 @@ export function App() {
           <FirewallView
             snapshot={firewallSnap}
             liveSamples={overviewSamples}
+            bucketSecs={bucketSecs}
+            windowSpanSecs={windowSpanSecs}
+            baseStartTs={inTauri && graphSnap ? graphSnap.range.start_ts : startTs}
+            baseEndTs={inTauri && graphSnap ? graphSnap.range.end_ts : endTs}
+            paused={paused}
             onToggleEnabled={(en) => void handleFirewallToggleEnabled(en)}
             onModeChange={(m) => void handleFirewallModeChange(m)}
             onSwitchProfile={(id) => void handleSwitchProfile(id)}

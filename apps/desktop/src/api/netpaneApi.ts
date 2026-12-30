@@ -7,6 +7,7 @@ export type FirewallMode = "click_to_block" | "ask_to_connect" | "lockdown";
 export type FirewallAction = "allow" | "block";
 export type SignatureStatus = "verified" | "unsigned" | "invalid" | "unknown";
 export type QuotaPeriod = "daily" | "weekly" | "monthly";
+export type NetworkAdapterKind = "wifi" | "ethernet" | "cellular" | "other";
 
 export interface DaemonStatus {
   version: string;
@@ -19,7 +20,20 @@ export interface DaemonStatus {
   incognito_enabled: boolean;
   alerts_snoozed: boolean;
   connected_via_pipe: boolean;
+  current_network_name: string | null;
   db_path: string;
+}
+
+export interface NetworkRecord {
+  id: number;
+  network_key: string;
+  display_name: string;
+  group_name: string | null;
+  effective_name: string;
+  adapter_kind: NetworkAdapterKind;
+  gateway_mac: string | null;
+  is_current: boolean;
+  total_bytes: number;
 }
 
 export interface TrafficPoint {
@@ -170,6 +184,7 @@ export async function fetchGraphSnapshot(params: {
   appId?: number | null;
   protocol?: string | null;
   publisher?: string | null;
+  networkFilter?: string | null;
 }): Promise<GraphSnapshot | null> {
   if (!isTauriRuntime()) return null;
   return tauriInvoke<GraphSnapshot>("query_graph", {
@@ -178,6 +193,7 @@ export async function fetchGraphSnapshot(params: {
     appId: params.appId ?? null,
     protocol: params.protocol ?? null,
     publisher: params.publisher ?? null,
+    networkFilter: params.networkFilter ?? null,
   });
 }
 
@@ -186,6 +202,7 @@ export async function fetchUsageSummary(params: {
   endTs: number;
   scope: NetworkScope;
   direction: TrafficDirection;
+  networkFilter?: string | null;
 }): Promise<UsageSummary | null> {
   if (!isTauriRuntime()) return null;
   return tauriInvoke<UsageSummary>("query_usage", {
@@ -193,6 +210,24 @@ export async function fetchUsageSummary(params: {
     endTs: params.endTs,
     scope: params.scope,
     direction: params.direction,
+    networkFilter: params.networkFilter ?? null,
+  });
+}
+
+export async function fetchNetworks(): Promise<NetworkRecord[] | null> {
+  if (!isTauriRuntime()) return null;
+  return tauriInvoke<NetworkRecord[]>("list_networks");
+}
+
+export async function setNetworkGroupApi(
+  networkId: number,
+  groupName: string | null,
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  const trimmed = groupName?.trim() ?? "";
+  await tauriInvoke<void>("set_network_group", {
+    networkId,
+    groupName: trimmed.length > 0 ? trimmed : null,
   });
 }
 
@@ -269,9 +304,15 @@ export async function exportUsageApi(
   startTs: number,
   endTs: number,
   format: ExportFormat,
+  networkFilter?: string | null,
 ): Promise<string | null> {
   if (!isTauriRuntime()) return null;
-  return tauriInvoke<string>("export_usage", { startTs, endTs, format });
+  return tauriInvoke<string>("export_usage", {
+    startTs,
+    endTs,
+    format,
+    networkFilter: networkFilter ?? null,
+  });
 }
 
 export async function clearHistoryApi(): Promise<void> {

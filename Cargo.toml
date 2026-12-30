@@ -53,7 +53,7 @@ png = "0.18"
 base64 = "0.23"
 
 # Windows APIs (used strictly in platform-windows)
-windows = { version = "0.59", features = [
+windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_NetworkManagement_IpHelper",

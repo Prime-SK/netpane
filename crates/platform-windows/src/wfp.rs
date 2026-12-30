@@ -100,7 +100,8 @@ mod inner {
             }
         }
 
-        /// Reconciles active Windows Filtering Platform rules to match `(enabled, mode, blocked_exe_paths)`.
+        /// Reconciles active Windows Filtering Platform rules to match
+        /// `(enabled, mode, blocked_exe_paths, allowed_exe_paths)`.
         /// Returns `Ok(true)` if WFP rules are actively enforced, or `Ok(false)` if running without
         /// Administrator rights (graceful Standard Mode).
         pub fn sync_state(
@@ -108,6 +109,7 @@ mod inner {
             enabled: bool,
             mode: FirewallMode,
             blocked_exe_paths: &[String],
+            allowed_exe_paths: &[String],
         ) -> Result<bool> {
             let mut guard = self
                 .session
@@ -150,6 +152,38 @@ mod inner {
                     if mode == FirewallMode::Lockdown {
                         add_loopback_permit_filters(sess.engine.0, &mut new_ids)?;
                         add_lockdown_block_filters(sess.engine.0, &mut new_ids)?;
+                    } else if mode == FirewallMode::AskToConnect {
+                        add_loopback_permit_filters(sess.engine.0, &mut new_ids)?;
+                        add_core_windows_permit_filters(sess.engine.0, &mut new_ids)?;
+                        for exe_path in allowed_exe_paths {
+                            if Path::new(exe_path).is_file() {
+                                add_app_action_filters(
+                                    sess.engine.0,
+                                    exe_path,
+                                    FWP_ACTION_PERMIT,
+                                    12,
+                                    "Netpane Allow",
+                                    &mut new_ids,
+                                )?;
+                            }
+                        }
+                        for exe_path in blocked_exe_paths {
+                            if is_protected_from_blocking(exe_path)
+                                || !Path::new(exe_path).is_file()
+                            {
+                                continue;
+                            }
+                            add_app_action_filters(
+                                sess.engine.0,
+                                exe_path,
+                                FWP_ACTION_BLOCK,
+                                10,
+                                "Netpane Block",
+                                &mut new_ids,
+                            )?;
+                        }
+                        // Default catch-all block for unrecognized new apps until user clicks Allow
+                        add_lockdown_block_filters(sess.engine.0, &mut new_ids)?;
                     } else {
                         for exe_path in blocked_exe_paths {
                             if is_protected_from_blocking(exe_path)
@@ -157,7 +191,14 @@ mod inner {
                             {
                                 continue;
                             }
-                            add_app_block_filters(sess.engine.0, exe_path, &mut new_ids)?;
+                            add_app_action_filters(
+                                sess.engine.0,
+                                exe_path,
+                                FWP_ACTION_BLOCK,
+                                10,
+                                "Netpane Block",
+                                &mut new_ids,
+                            )?;
                         }
                     }
                     Ok(())
@@ -255,9 +296,41 @@ mod inner {
         }
     }
 
-    unsafe fn add_app_block_filters(
+    unsafe fn add_core_windows_permit_filters(
+        engine: HANDLE,
+        out_ids: &mut Vec<u64>,
+    ) -> Result<()> {
+        let mut core_paths: Vec<String> = vec![
+            r"C:\Windows\System32\svchost.exe".to_string(),
+            r"C:\Windows\System32\lsass.exe".to_string(),
+            r"C:\Windows\System32\services.exe".to_string(),
+        ];
+        if let Ok(self_exe) = std::env::current_exe() {
+            if let Some(s) = self_exe.to_str() {
+                core_paths.push(s.to_string());
+            }
+        }
+        for path in core_paths {
+            if Path::new(&path).is_file() {
+                add_app_action_filters(
+                    engine,
+                    &path,
+                    FWP_ACTION_PERMIT,
+                    14,
+                    "Netpane Core Allow",
+                    out_ids,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    unsafe fn add_app_action_filters(
         engine: HANDLE,
         exe_path: &str,
+        action: windows::Win32::NetworkManagement::WindowsFilteringPlatform::FWP_ACTION_TYPE,
+        weight: u8,
+        prefix: &str,
         out_ids: &mut Vec<u64>,
     ) -> Result<()> {
         let wide_path: Vec<u16> = exe_path.encode_utf16().chain(std::iter::once(0)).collect();
@@ -273,7 +346,7 @@ mod inner {
             return Ok(());
         }
 
-        let mut filter_name: Vec<u16> = format!("Netpane Block: {exe_path}")
+        let mut filter_name: Vec<u16> = format!("{prefix}: {exe_path}")
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
@@ -306,13 +379,13 @@ mod inner {
                 subLayerKey: NETPANE_SUBLAYER_GUID,
                 weight: FWP_VALUE0 {
                     r#type: FWP_UINT8,
-                    Anonymous: FWP_VALUE0_0 { uint8: 10 },
+                    Anonymous: FWP_VALUE0_0 { uint8: weight },
                 },
                 numFilterConditions: 1,
                 filterCondition: &condition as *const FWPM_FILTER_CONDITION0 as *mut _,
                 ..Default::default()
             };
-            filter.action.r#type = FWP_ACTION_BLOCK;
+            filter.action.r#type = action;
 
             let mut fid = 0u64;
             let add_rc = FwpmFilterAdd0(engine, &filter, None, Some(&mut fid));
@@ -475,6 +548,7 @@ impl NativeWfpController {
         _enabled: bool,
         _mode: FirewallMode,
         _blocked_exe_paths: &[String],
+        _allowed_exe_paths: &[String],
     ) -> Result<bool> {
         Ok(false)
     }

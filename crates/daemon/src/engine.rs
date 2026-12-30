@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -9,8 +9,9 @@ use anyhow::Result;
 use chrono::Utc;
 use directories::ProjectDirs;
 use netpane_core_model::{
-    AppUsageRow, CaptureMode, DaemonEvent, DaemonStatus, ExportFormat, FirewallMode,
-    FirewallSnapshot, IpcRequest, IpcResponse, ProtocolKind, TrafficSample, TrafficTick,
+    AppUsageRow, AskDecision, CaptureMode, DaemonEvent, DaemonStatus, ExportFormat, FirewallAction,
+    FirewallMode, FirewallSnapshot, IpcRequest, IpcResponse, PendingConnection, ProtocolKind,
+    TrafficSample, TrafficTick,
 };
 use netpane_detector::{
     BandwidthQuotaDetector, BinaryChangeDetector, FirstAccessDetector, LanScanObservation,
@@ -19,11 +20,13 @@ use netpane_detector::{
 use netpane_geoip::OfflineGeoResolver;
 use netpane_platform_traits::{RawTrafficEvent, TrafficCollector};
 use netpane_platform_windows::{
-    detect_active_network, scan_local_network, snapshot_system_integrity, DnsCache,
-    NativeWfpController, WindowsEtwCollector, WindowsProcessInspector,
+    detect_active_network, is_protected_from_blocking, scan_local_network,
+    snapshot_system_integrity, DnsCache, NativeWfpController, WindowsEtwCollector,
+    WindowsProcessInspector,
 };
 use netpane_storage::Storage;
 use tokio::sync::{broadcast, mpsc};
+use uuid::Uuid;
 
 /// Resolves the default persistent SQLite database path under `%LOCALAPPDATA%\Netpane`.
 #[must_use]
@@ -55,6 +58,8 @@ pub struct NetpaneEngine {
     current_network_id: Arc<AtomicI64>,
     current_network_name: Arc<Mutex<Option<String>>>,
     current_network_is_wifi: Arc<AtomicBool>,
+    pending_prompts: Arc<Mutex<Vec<PendingConnection>>>,
+    session_allowed_paths: Arc<Mutex<HashSet<String>>>,
     running: Arc<AtomicBool>,
     started_at: Instant,
     events_tx: broadcast::Sender<DaemonEvent>,
@@ -107,6 +112,8 @@ impl NetpaneEngine {
             current_network_id: Arc::new(AtomicI64::new(0)),
             current_network_name: Arc::new(Mutex::new(None)),
             current_network_is_wifi: Arc::new(AtomicBool::new(false)),
+            pending_prompts: Arc::new(Mutex::new(Vec::new())),
+            session_allowed_paths: Arc::new(Mutex::new(HashSet::new())),
             running: Arc::new(AtomicBool::new(true)),
             started_at: Instant::now(),
             events_tx,
@@ -241,7 +248,9 @@ impl NetpaneEngine {
     pub async fn stop(&self) {
         self.running.store(false, Ordering::SeqCst);
         let _ = self.collector.stop().await;
-        let _ = self.wfp.sync_state(false, FirewallMode::ClickToBlock, &[]);
+        let _ = self
+            .wfp
+            .sync_state(false, FirewallMode::ClickToBlock, &[], &[]);
     }
 
     fn active_firewall_mode(&self) -> FirewallMode {
@@ -253,21 +262,31 @@ impl NetpaneEngine {
             .unwrap_or(FirewallMode::ClickToBlock)
     }
 
-    /// Reconciles active SQLite firewall profile & block rules against Windows WFP.
+    /// Reconciles active SQLite firewall profile & allow/block rules against Windows WFP.
     fn reconcile_wfp(&self) {
         let enabled = self.firewall_enabled.load(Ordering::Relaxed);
-        let (mode, blocked_paths) = match self.storage.lock() {
+        let (mode, blocked_paths, mut allowed_paths) = match self.storage.lock() {
             Ok(store) => match store.active_firewall_profile() {
                 Ok(profile) => {
-                    let paths = store.list_blocked_exe_paths(profile.id).unwrap_or_default();
-                    (profile.mode, paths)
+                    let blocked = store.list_blocked_exe_paths(profile.id).unwrap_or_default();
+                    let allowed = store.list_allowed_exe_paths(profile.id).unwrap_or_default();
+                    (profile.mode, blocked, allowed)
                 }
-                Err(_) => (FirewallMode::ClickToBlock, Vec::new()),
+                Err(_) => (FirewallMode::ClickToBlock, Vec::new(), Vec::new()),
             },
-            Err(_) => (FirewallMode::ClickToBlock, Vec::new()),
+            Err(_) => (FirewallMode::ClickToBlock, Vec::new(), Vec::new()),
         };
 
-        match self.wfp.sync_state(enabled, mode, &blocked_paths) {
+        if let Ok(sess) = self.session_allowed_paths.lock() {
+            for p in sess.iter() {
+                allowed_paths.push(p.clone());
+            }
+        }
+
+        match self
+            .wfp
+            .sync_state(enabled, mode, &blocked_paths, &allowed_paths)
+        {
             Ok(enforced) => {
                 self.wfp_enforced.store(enforced, Ordering::SeqCst);
             }
@@ -476,9 +495,17 @@ impl NetpaneEngine {
                     .map_err(|e| e.to_string())
                     .and_then(|s| {
                         let active = s.active_firewall_profile().map_err(|e| e.to_string())?;
+                        if mode == FirewallMode::AskToConnect {
+                            let _ = s.grandfather_existing_apps_as_allowed(active.id);
+                        }
                         s.set_profile_mode(active.id, mode)
                             .map_err(|e| e.to_string())
                     });
+                if mode != FirewallMode::AskToConnect {
+                    if let Ok(mut queue) = self.pending_prompts.lock() {
+                        queue.clear();
+                    }
+                }
                 match res {
                     Ok(()) => {
                         self.reconcile_wfp();
@@ -492,7 +519,16 @@ impl NetpaneEngine {
                     .storage
                     .lock()
                     .map_err(|e| e.to_string())
-                    .and_then(|mut s| s.set_active_profile(profile_id).map_err(|e| e.to_string()));
+                    .and_then(|mut s| {
+                        s.set_active_profile(profile_id)
+                            .map_err(|e| e.to_string())?;
+                        if let Ok(active) = s.active_firewall_profile() {
+                            if active.mode == FirewallMode::AskToConnect {
+                                let _ = s.grandfather_existing_apps_as_allowed(active.id);
+                            }
+                        }
+                        Ok(())
+                    });
                 match res {
                     Ok(()) => {
                         self.reconcile_wfp();
@@ -538,6 +574,9 @@ impl NetpaneEngine {
                         s.set_app_firewall_rule(target_profile, app_id, action)
                             .map_err(|e| e.to_string())
                     });
+                if let Ok(mut queue) = self.pending_prompts.lock() {
+                    queue.retain(|p| p.app_id != app_id);
+                }
                 match res {
                     Ok(()) => {
                         self.reconcile_wfp();
@@ -545,6 +584,55 @@ impl NetpaneEngine {
                     }
                     Err(message) => IpcResponse::Error { message },
                 }
+            }
+            IpcRequest::ListPendingPrompts => {
+                let list = self
+                    .pending_prompts
+                    .lock()
+                    .map(|q| q.clone())
+                    .unwrap_or_default();
+                IpcResponse::PendingPrompts(list)
+            }
+            IpcRequest::ResolvePendingPrompt {
+                prompt_id,
+                decision,
+            } => {
+                let prompt = self.pending_prompts.lock().ok().and_then(|mut q| {
+                    let pos = q.iter().position(|p| p.prompt_id == prompt_id)?;
+                    Some(q.remove(pos))
+                });
+                let Some(prompt) = prompt else {
+                    return IpcResponse::Ack;
+                };
+                match decision {
+                    AskDecision::Allow | AskDecision::Block => {
+                        let action = if decision == AskDecision::Allow {
+                            FirewallAction::Allow
+                        } else {
+                            FirewallAction::Block
+                        };
+                        let res = self
+                            .storage
+                            .lock()
+                            .map_err(|e| e.to_string())
+                            .and_then(|s| {
+                                let active =
+                                    s.active_firewall_profile().map_err(|e| e.to_string())?;
+                                s.set_app_firewall_rule(active.id, prompt.app_id, action)
+                                    .map_err(|e| e.to_string())
+                            });
+                        if let Err(message) = res {
+                            return IpcResponse::Error { message };
+                        }
+                    }
+                    AskDecision::AllowOnce => {
+                        if let Ok(mut sess) = self.session_allowed_paths.lock() {
+                            sess.insert(prompt.exe_path);
+                        }
+                    }
+                }
+                self.reconcile_wfp();
+                IpcResponse::Ack
             }
             IpcRequest::ListAlerts { limit, unread_only } => {
                 let Ok(guard) = self.storage.lock() else {
@@ -753,10 +841,21 @@ impl NetpaneEngine {
         let mut samples = Vec::with_capacity(flows.len());
         let mut app_totals: HashMap<i64, AppUsageRow> = HashMap::new();
         let mut new_alerts = Vec::new();
+        let mut new_prompts = Vec::new();
         let is_incognito = self.incognito.load(Ordering::Relaxed);
         let active_network_id = self.current_network_id.load(Ordering::Relaxed);
+        let fw_enabled = self.firewall_enabled.load(Ordering::Relaxed);
 
         if let Ok(mut store) = self.storage.lock() {
+            let active_profile = store.active_firewall_profile().ok();
+            let ask_profile_id = if fw_enabled {
+                active_profile
+                    .filter(|p| p.mode == FirewallMode::AskToConnect)
+                    .map(|p| p.id)
+            } else {
+                None
+            };
+
             for (key, (b_in, b_out)) in flows {
                 if b_in == 0 && b_out == 0 {
                     continue;
@@ -811,6 +910,42 @@ impl NetpaneEngine {
                             if let Ok(alert_id) = store.insert_alert(&alert) {
                                 alert.id = alert_id;
                                 new_alerts.push(alert);
+                            }
+                        }
+                    }
+                }
+
+                // Queue an Ask-to-Connect prompt when a new app without a rule appears
+                if let Some(profile_id) = ask_profile_id {
+                    if !is_protected_from_blocking(&meta.exe_path) {
+                        let has_rule = store
+                            .app_has_firewall_rule(profile_id, outcome.app_id)
+                            .unwrap_or(true);
+                        let is_session_allowed = self
+                            .session_allowed_paths
+                            .lock()
+                            .map(|s| s.contains(&meta.exe_path))
+                            .unwrap_or(false);
+                        if !has_rule && !is_session_allowed {
+                            if let Ok(mut queue) = self.pending_prompts.lock() {
+                                if !queue.iter().any(|p| p.app_id == outcome.app_id)
+                                    && queue.len() < 12
+                                {
+                                    let prompt = PendingConnection {
+                                        prompt_id: Uuid::new_v4(),
+                                        app_id: outcome.app_id,
+                                        exe_path: meta.exe_path.clone(),
+                                        display_name: meta.display_name.clone(),
+                                        publisher: meta.publisher.clone(),
+                                        signature_status: meta.signature_status,
+                                        icon_data_url: None,
+                                        remote_host: target_label.to_string(),
+                                        remote_port: 0,
+                                        created_at: Utc::now(),
+                                    };
+                                    queue.push(prompt.clone());
+                                    new_prompts.push(prompt);
+                                }
                             }
                         }
                     }
@@ -879,6 +1014,9 @@ impl NetpaneEngine {
 
         for alert in new_alerts {
             let _ = self.events_tx.send(DaemonEvent::AlertRaised(alert));
+        }
+        for prompt in new_prompts {
+            let _ = self.events_tx.send(DaemonEvent::AskToConnectPrompt(prompt));
         }
     }
 }

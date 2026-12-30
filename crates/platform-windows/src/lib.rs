@@ -32,7 +32,7 @@ pub use lan::{scan_local_network, LanScanResult};
 pub use network::{detect_active_network, DetectedNetwork};
 pub use process::{is_process_elevated, WindowsProcessInspector};
 pub use security::snapshot_system_integrity;
-pub use wfp::NativeWfpController;
+pub use wfp::{is_protected_from_blocking, NativeWfpController};
 
 /// Dual-mode Windows collector:
 /// - Automatically starts native Windows ETW (`Microsoft-Windows-Kernel-Network` + DNS Client)

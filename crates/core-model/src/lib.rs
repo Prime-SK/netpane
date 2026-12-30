@@ -12,7 +12,7 @@ pub use firewall::{
     FirewallAction, FirewallAppRow, FirewallMode, FirewallProfile, FirewallRule, FirewallSnapshot,
 };
 pub use ipc::{
-    CaptureMode, DaemonEvent, DaemonStatus, ExportFormat, IpcRequest, IpcResponse,
+    AskDecision, CaptureMode, DaemonEvent, DaemonStatus, ExportFormat, IpcRequest, IpcResponse,
     PendingConnection,
 };
 pub use protocol::{classify_port, is_lan_ip, ProtocolKind};

@@ -1,3 +1,4 @@
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -6,8 +7,8 @@ use crate::{
     firewall::{FirewallAction, FirewallMode, FirewallSnapshot},
     protocol::ProtocolKind,
     traffic::{
-        GraphSnapshot, LanDevice, NetworkRecord, NetworkScope, QuotaStatus, TimeRange,
-        TrafficDirection, TrafficTick, UsageQuota, UsageSummary,
+        GraphSnapshot, LanDevice, NetworkRecord, NetworkScope, QuotaStatus, SignatureStatus,
+        TimeRange, TrafficDirection, TrafficTick, UsageQuota, UsageSummary,
     },
 };
 
@@ -48,13 +49,26 @@ pub struct DaemonStatus {
     pub db_path: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AskDecision {
+    Allow,
+    Block,
+    AllowOnce,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingConnection {
     pub prompt_id: Uuid,
+    pub app_id: i64,
     pub exe_path: String,
     pub display_name: String,
+    pub publisher: Option<String>,
+    pub signature_status: SignatureStatus,
+    pub icon_data_url: Option<String>,
     pub remote_host: String,
     pub remote_port: u16,
+    pub created_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,6 +118,11 @@ pub enum IpcRequest {
         app_id: i64,
         action: FirewallAction,
     },
+    ListPendingPrompts,
+    ResolvePendingPrompt {
+        prompt_id: Uuid,
+        decision: AskDecision,
+    },
     ListAlerts {
         limit: u32,
         unread_only: bool,
@@ -143,6 +162,7 @@ pub enum IpcResponse {
         content: String,
     },
     FirewallState(FirewallSnapshot),
+    PendingPrompts(Vec<PendingConnection>),
     Alerts(Vec<AlertEvent>),
     Quota(QuotaStatus),
     LanDevices(Vec<LanDevice>),

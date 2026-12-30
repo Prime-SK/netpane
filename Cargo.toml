@@ -10,6 +10,7 @@ members = [
     "crates/geoip",
     "crates/daemon",
     "apps/desktop/src-tauri",
+    "apps/desktop-gpui",
 ]
 
 [workspace.package]

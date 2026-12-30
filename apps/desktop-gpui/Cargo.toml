@@ -1,0 +1,39 @@
+[package]
+name = "netpane-desktop-gpui"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.88"
+license.workspace = true
+description = "Pure-Rust native GPU desktop GUI for Netpane powered by GPUI (Zed's DirectX 11 + DirectWrite framework, zero WebView2)."
+
+[[bin]]
+name = "netpane-gpui"
+path = "src/main.rs"
+
+[dependencies]
+netpane-core-model.workspace = true
+netpane-daemon.workspace = true
+
+gpui = { package = "gpui-pre", version = "=0.3.14" }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14" }
+image = { version = "0.25", default-features = false, features = ["png"] }
+tray-icon = "0.27"
+rfd = "0.17"
+arboard = "3"
+
+base64.workspace = true
+png.workspace = true
+tokio.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+directories.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[lints]
+workspace = true

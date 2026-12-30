@@ -6,6 +6,12 @@ pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
         .map_err(|e| format!("Clipboard write failed: {e}"))
 }
 
+/// Reads plain text from the Windows clipboard via `arboard`.
+pub fn read_from_clipboard() -> Option<String> {
+    let mut cb = arboard::Clipboard::new().ok()?;
+    cb.get_text().ok()
+}
+
 /// Opens a native Windows Save File dialog via `rfd` and writes exported text content.
 #[allow(dead_code)]
 pub fn save_export_file_sync(

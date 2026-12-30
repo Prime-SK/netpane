@@ -153,11 +153,16 @@ pub fn brand_logo_image() -> Option<Arc<RenderImage>> {
 #[derive(Debug, Default)]
 pub struct IconCache {
     images: HashMap<i64, Arc<RenderImage>>,
+    by_url: HashMap<String, Arc<RenderImage>>,
 }
 
 impl IconCache {
     pub fn get(&self, app_id: i64) -> Option<Arc<RenderImage>> {
         self.images.get(&app_id).cloned()
+    }
+
+    pub fn get_url(&self, data_url: &str) -> Option<Arc<RenderImage>> {
+        self.by_url.get(data_url).cloned()
     }
 
     pub fn ingest(&mut self, app_id: i64, data_url: Option<&str>) {
@@ -167,14 +172,33 @@ impl IconCache {
         let Some(url) = data_url else {
             return;
         };
-        let Some(b64) = url.strip_prefix("data:image/png;base64,") else {
+        if let Some(existing) = self.by_url.get(url) {
+            self.images.insert(app_id, Arc::clone(existing));
             return;
-        };
-        let Ok(png_bytes) = base64::engine::general_purpose::STANDARD.decode(b64) else {
-            return;
-        };
-        if let Some(img) = png_to_render_image(&png_bytes) {
+        }
+        if let Some(img) = decode_data_url(url) {
+            if self.by_url.len() < 512 {
+                self.by_url.insert(url.to_string(), Arc::clone(&img));
+            }
             self.images.insert(app_id, img);
         }
     }
+
+    pub fn ingest_url(&mut self, data_url: Option<&str>) {
+        let Some(url) = data_url else {
+            return;
+        };
+        if self.by_url.contains_key(url) || self.by_url.len() >= 512 {
+            return;
+        }
+        if let Some(img) = decode_data_url(url) {
+            self.by_url.insert(url.to_string(), img);
+        }
+    }
+}
+
+fn decode_data_url(url: &str) -> Option<Arc<RenderImage>> {
+    let b64 = url.strip_prefix("data:image/png;base64,")?;
+    let png_bytes = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
+    png_to_render_image(&png_bytes)
 }

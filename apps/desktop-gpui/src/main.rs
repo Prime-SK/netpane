@@ -3,14 +3,17 @@
 mod app;
 mod assets;
 mod backend;
+mod calendar;
 mod flags;
 mod format;
 mod graph_canvas;
 mod helpers;
 mod mini_window;
+mod text_input;
 mod theme;
 mod timeline_math;
 mod tray;
+mod usage_view;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};

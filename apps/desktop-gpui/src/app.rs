@@ -1,27 +1,32 @@
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use chrono::{Datelike, NaiveDate};
 use gpui::{
-    deferred, div, hsla, img, prelude::*, px, rgba, svg, AnyElement, Bounds, Context, FocusHandle,
-    FontWeight, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    Pixels, Render, Window, WindowControlArea,
+    deferred, div, hsla, img, prelude::*, px, rgba, svg, AnyElement, Bounds, Context, Entity,
+    FocusHandle, FontWeight, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Render, Window, WindowControlArea,
 };
 use netpane_core_model::{
     CaptureMode, DaemonStatus, GraphSnapshot, IpcRequest, IpcResponse, NetworkAdapterKind,
-    NetworkRecord, ProtocolKind, TimeRange,
+    NetworkRecord, NetworkScope, ProtocolKind, QuotaPeriod, QuotaStatus, TimeRange,
+    TrafficDirection, UsageSummary,
 };
 
 use crate::assets::Icon;
 use crate::backend::{brand_logo_image, BackendClient, IconCache};
+use crate::calendar::{default_usage_selection, today_local, UsageDateSelection};
 use crate::flags::country_flag;
 use crate::format::format_bytes;
 use crate::graph_canvas::{
     time_scrubber_element, traffic_canvas_element, ScrubberPaintData, TrafficPaintData,
     SCRUBBER_TRACK_PAD,
 };
+use crate::text_input::{InputSubmit, SimpleInput};
 use crate::theme::{elev_menu, AppTheme, Palette, UiFont};
 use crate::timeline_math::{build_epoch_aligned_series, compute_viewport_bounds, GraphSample};
 
@@ -180,6 +185,10 @@ pub enum OpenPopover {
     BrandMenu,
     Network,
     Scale,
+    UsageCalendar,
+    UsagePeriodMode,
+    UsageScope,
+    UsageDirection,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,21 +206,29 @@ pub struct AppShellHandles {
 }
 
 pub struct NetpaneRoot {
-    backend: BackendClient,
-    handles: AppShellHandles,
-    icon_cache: IconCache,
-    focus_handle: FocusHandle,
+    pub(crate) backend: BackendClient,
+    pub(crate) handles: AppShellHandles,
+    pub(crate) icon_cache: IconCache,
+    pub(crate) focus_handle: FocusHandle,
     unfocused_tick_pending: bool,
 
-    active_tab: MainTab,
-    theme: AppTheme,
-    open_popover: Option<OpenPopover>,
-    incognito: bool,
-    alerts_snoozed: bool,
-    show_hardware: bool,
-    unread_alerts: usize,
-    status: Option<DaemonStatus>,
-    notice: Option<String>,
+    pub(crate) active_tab: MainTab,
+    pub(crate) theme: AppTheme,
+    pub(crate) open_popover: Option<OpenPopover>,
+    pub(crate) incognito: bool,
+    pub(crate) alerts_snoozed: bool,
+    pub(crate) show_hardware: bool,
+    pub(crate) unread_alerts: usize,
+    pub(crate) status: Option<DaemonStatus>,
+    pub(crate) notice: Option<String>,
+    toast: Option<(u64, String, bool)>,
+    toast_seq: u64,
+
+    // Shared network picker + inline Group / Rename state
+    pub(crate) selected_network: Option<String>,
+    pub(crate) networks: Vec<NetworkRecord>,
+    network_managing: bool,
+    network_group_inputs: HashMap<i64, Entity<SimpleInput>>,
 
     // Graph state (universal 60 FPS continuous timeline)
     sub_filter: SubFilter,
@@ -220,8 +237,6 @@ pub struct NetpaneRoot {
     selected_app_id: Option<i64>,
     selected_protocol: Option<ProtocolKind>,
     selected_publisher: Option<String>,
-    selected_network: Option<String>,
-    networks: Vec<NetworkRecord>,
     graph_snapshot: Option<GraphSnapshot>,
     graph_samples: Vec<GraphSample>,
     base_start_ts: f64,
@@ -239,6 +254,25 @@ pub struct NetpaneRoot {
     scrubber_bounds: Rc<Cell<Bounds<Pixels>>>,
     graph_drag_start_ts: Option<f64>,
     scrubber_drag: Option<(ScrubberDragMode, f32, f32, f32)>,
+
+    // Usage tab + Calendar + Bandwidth Quota modal state
+    pub(crate) usage_date: UsageDateSelection,
+    pub(crate) usage_scope: NetworkScope,
+    pub(crate) usage_direction: TrafficDirection,
+    pub(crate) usage_summary: Option<UsageSummary>,
+    pub(crate) quota_status: Option<QuotaStatus>,
+    pub(crate) usage_expand_apps: bool,
+    pub(crate) usage_expand_hosts: bool,
+    pub(crate) usage_expand_protos: bool,
+    pub(crate) cal_view_year: i32,
+    pub(crate) cal_view_month: u32,
+    pub(crate) cal_custom_draft_start: Option<NaiveDate>,
+    pub(crate) quota_modal_open: bool,
+    pub(crate) quota_period: QuotaPeriod,
+    pub(crate) quota_enabled: bool,
+    pub(crate) quota_name_input: Entity<SimpleInput>,
+    pub(crate) quota_limit_input: Entity<SimpleInput>,
+    pub(crate) quota_warn_input: Entity<SimpleInput>,
 }
 
 impl NetpaneRoot {
@@ -252,6 +286,22 @@ impl NetpaneRoot {
         let default_win = TimeWindow::Minutes5;
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
+        let today = today_local();
+        let theme = AppTheme::Dark;
+
+        let quota_name_input =
+            cx.new(|cx| SimpleInput::new("Monthly ISP Cap", "Monthly ISP Cap", false, theme, cx));
+        let quota_limit_input = cx.new(|cx| SimpleInput::new("500", "500", true, theme, cx));
+        let quota_warn_input = cx.new(|cx| SimpleInput::new("80", "80", true, theme, cx));
+
+        for inp in [&quota_name_input, &quota_limit_input, &quota_warn_input] {
+            cx.subscribe(inp, |this, _, _: &InputSubmit, cx| {
+                if this.quota_modal_open {
+                    this.save_quota_modal(cx);
+                }
+            })
+            .detach();
+        }
 
         let app = Self {
             backend,
@@ -260,7 +310,7 @@ impl NetpaneRoot {
             focus_handle,
             unfocused_tick_pending: false,
             active_tab: MainTab::Graph,
-            theme: AppTheme::Dark,
+            theme,
             open_popover: None,
             incognito: false,
             alerts_snoozed: false,
@@ -268,14 +318,18 @@ impl NetpaneRoot {
             unread_alerts: 0,
             status: None,
             notice: None,
+            toast: None,
+            toast_seq: 0,
+            selected_network: None,
+            networks: Vec::new(),
+            network_managing: false,
+            network_group_inputs: HashMap::new(),
             sub_filter: SubFilter::Apps,
             time_window: default_win,
             scale_preset: ScalePreset::Auto,
             selected_app_id: None,
             selected_protocol: None,
             selected_publisher: None,
-            selected_network: None,
-            networks: Vec::new(),
             graph_snapshot: None,
             graph_samples: Vec::new(),
             base_start_ts: now - default_win.span_secs() as f64,
@@ -291,6 +345,23 @@ impl NetpaneRoot {
             scrubber_bounds: Rc::new(Cell::new(Bounds::default())),
             graph_drag_start_ts: None,
             scrubber_drag: None,
+            usage_date: default_usage_selection(),
+            usage_scope: NetworkScope::All,
+            usage_direction: TrafficDirection::Both,
+            usage_summary: None,
+            quota_status: None,
+            usage_expand_apps: false,
+            usage_expand_hosts: false,
+            usage_expand_protos: false,
+            cal_view_year: today.year(),
+            cal_view_month: today.month(),
+            cal_custom_draft_start: None,
+            quota_modal_open: false,
+            quota_period: QuotaPeriod::Monthly,
+            quota_enabled: true,
+            quota_name_input,
+            quota_limit_input,
+            quota_warn_input,
         };
 
         app.refresh_graph(cx);
@@ -299,20 +370,67 @@ impl NetpaneRoot {
         app
     }
 
-    fn spawn_poll_loops(&self, cx: &mut Context<Self>) {
-        // Fast 1-second active-tab poll (zero polling when this window is closed!)
-        cx.spawn(async move |this, cx| loop {
-            cx.background_executor().timer(Duration::from_secs(1)).await;
-            let alive = this.update(cx, |state, cx| {
-                if !state.paused {
-                    state.refresh_status_only(cx);
-                    if state.active_tab == MainTab::Graph {
-                        state.refresh_graph(cx);
-                    }
+    pub(crate) fn show_toast(&mut self, msg: String, is_error: bool, cx: &mut Context<Self>) {
+        self.toast_seq = self.toast_seq.wrapping_add(1);
+        let id = self.toast_seq;
+        self.toast = Some((id, msg, is_error));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(3200))
+                .await;
+            let _ = this.update(cx, |state, cx| {
+                if state.toast.as_ref().is_some_and(|(cur, _, _)| *cur == id) {
+                    state.toast = None;
+                    cx.notify();
                 }
             });
-            if alive.is_err() {
-                break;
+        })
+        .detach();
+    }
+
+    fn sync_input_themes(&self, cx: &mut Context<Self>) {
+        let theme = self.theme;
+        for inp in [
+            &self.quota_name_input,
+            &self.quota_limit_input,
+            &self.quota_warn_input,
+        ] {
+            inp.update(cx, |i, cx| i.set_theme(theme, cx));
+        }
+        for inp in self.network_group_inputs.values() {
+            inp.update(cx, |i, cx| i.set_theme(theme, cx));
+        }
+    }
+
+    fn refresh_active_tab_data(&self, cx: &mut Context<Self>) {
+        match self.active_tab {
+            MainTab::Graph => self.refresh_graph(cx),
+            MainTab::Usage => self.refresh_usage(cx),
+            _ => {}
+        }
+    }
+
+    fn spawn_poll_loops(&self, cx: &mut Context<Self>) {
+        // Fast 1-second active-tab poll (zero polling when this window is closed!)
+        cx.spawn(async move |this, cx| {
+            let mut tick: u64 = 0;
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                tick = tick.wrapping_add(1);
+                let alive = this.update(cx, |state, cx| {
+                    if !state.paused {
+                        state.refresh_status_only(cx);
+                        match state.active_tab {
+                            MainTab::Graph => state.refresh_graph(cx),
+                            MainTab::Usage if tick.is_multiple_of(2) => state.refresh_usage(cx),
+                            _ => {}
+                        }
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
             }
         })
         .detach();
@@ -537,10 +655,17 @@ impl NetpaneRoot {
     }
 
     fn handle_key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        if ev.keystroke.key == "escape"
-            && (self.open_popover.take().is_some() || self.selection_ts.take().is_some())
-        {
-            cx.notify();
+        if ev.keystroke.key == "escape" {
+            if self.quota_modal_open {
+                self.quota_modal_open = false;
+                cx.notify();
+            } else if self.open_popover.take().is_some() {
+                self.network_managing = false;
+                self.cal_custom_draft_start = None;
+                cx.notify();
+            } else if self.selection_ts.take().is_some() {
+                cx.notify();
+            }
         }
     }
 
@@ -890,8 +1015,11 @@ impl NetpaneRoot {
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.active_tab = tab;
                 this.open_popover = None;
-                if tab == MainTab::Graph {
-                    this.refresh_graph(cx);
+                this.network_managing = false;
+                match tab {
+                    MainTab::Graph => this.refresh_graph(cx),
+                    MainTab::Usage => this.refresh_usage(cx),
+                    _ => {}
                 }
                 cx.notify();
             }))
@@ -982,69 +1110,7 @@ impl NetpaneRoot {
                     .child(key.label())
             }));
 
-        let net_open = self.open_popover == Some(OpenPopover::Network);
-        let net_filtered = self.selected_network.is_some();
-        let net_label = self
-            .selected_network
-            .as_deref()
-            .unwrap_or("All Networks")
-            .to_string();
-        let net_ico = self
-            .selected_network
-            .as_deref()
-            .and_then(|sel| self.networks.iter().find(|n| n.effective_name == sel))
-            .map(|n| adapter_icon(n.adapter_kind))
-            .unwrap_or(Icon::Globe);
-
-        let net_trigger = div()
-            .id("network-picker-btn")
-            .h(px(28.0))
-            .px(px(10.0))
-            .rounded(px(6.0))
-            .bg(if net_open { p.bg_hover } else { p.bg_panel })
-            .border_1()
-            .border_color(if net_open || net_filtered {
-                p.border_strong
-            } else {
-                p.border_subtle
-            })
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(7.0))
-            .cursor_pointer()
-            .hover(move |s| s.bg(p.bg_hover))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.open_popover = if this.open_popover == Some(OpenPopover::Network) {
-                    None
-                } else {
-                    Some(OpenPopover::Network)
-                };
-                cx.notify();
-            }))
-            .child(
-                svg()
-                    .path(net_ico.path())
-                    .size(px(13.5))
-                    .text_color(if net_filtered {
-                        p.accent_blue
-                    } else {
-                        p.text_secondary
-                    }),
-            )
-            .child(
-                div()
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(p.text_primary)
-                    .child(net_label),
-            )
-            .child(
-                svg()
-                    .path(Icon::ChevronDown.path())
-                    .size(px(12.0))
-                    .text_color(p.text_muted),
-            );
+        let net_trigger = self.render_network_trigger(p, cx);
 
         let time_pills = div()
             .flex()
@@ -1957,23 +2023,250 @@ impl NetpaneRoot {
             .into_any_element()
     }
 
+    /// Shared `All Networks v` trigger button used on both Graph and Usage subbars.
+    pub(crate) fn render_network_trigger(&self, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+        let net_open = self.open_popover == Some(OpenPopover::Network);
+        let net_filtered = self.selected_network.is_some();
+        let net_label = self
+            .selected_network
+            .as_deref()
+            .unwrap_or("All Networks")
+            .to_string();
+
+        let matched: Vec<&NetworkRecord> = self
+            .selected_network
+            .as_deref()
+            .map(|sel| {
+                self.networks
+                    .iter()
+                    .filter(|n| n.effective_name == sel)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let net_ico = if matched.len() > 1 {
+            Icon::Layers
+        } else if let Some(first) = matched.first() {
+            adapter_icon(first.adapter_kind)
+        } else {
+            Icon::Globe
+        };
+        let is_live = matched.iter().any(|n| n.is_current);
+
+        div()
+            .id("network-picker-btn")
+            .h(px(28.0))
+            .px(px(10.0))
+            .rounded(px(6.0))
+            .bg(if net_open { p.bg_hover } else { p.bg_panel })
+            .border_1()
+            .border_color(if net_open || net_filtered {
+                p.border_strong
+            } else {
+                p.border_subtle
+            })
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(7.0))
+            .cursor_pointer()
+            .hover(move |s| s.bg(p.bg_hover))
+            .on_click(cx.listener(|this, _, _, cx| {
+                if this.open_popover == Some(OpenPopover::Network) {
+                    this.open_popover = None;
+                    this.network_managing = false;
+                } else {
+                    this.network_managing = false;
+                    this.open_popover = Some(OpenPopover::Network);
+                }
+                cx.notify();
+            }))
+            .child(
+                svg()
+                    .path(net_ico.path())
+                    .size(px(13.5))
+                    .text_color(if net_filtered {
+                        p.accent_blue
+                    } else {
+                        p.text_secondary
+                    }),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.text_primary)
+                    .child(net_label),
+            )
+            .when(is_live, |d| {
+                d.child(div().size(px(6.0)).rounded_full().bg(p.success))
+            })
+            .child(
+                svg()
+                    .path(Icon::ChevronDown.path())
+                    .size(px(12.0))
+                    .text_color(p.text_muted),
+            )
+            .into_any_element()
+    }
+
+    fn open_network_manager(&mut self, cx: &mut Context<Self>) {
+        let theme = self.theme;
+        self.network_group_inputs.clear();
+        for net in &self.networks {
+            let net_id = net.id;
+            let initial = net.group_name.clone().unwrap_or_default();
+            let inp = cx.new(|cx| {
+                SimpleInput::new("Group name (e.g. Home Network)", initial, false, theme, cx)
+            });
+            cx.subscribe(&inp, move |this, entity, _: &InputSubmit, cx| {
+                let val = entity.read(cx).value().to_string();
+                this.save_network_group(net_id, Some(val), cx);
+            })
+            .detach();
+            self.network_group_inputs.insert(net_id, inp);
+        }
+        self.network_managing = true;
+        cx.notify();
+    }
+
+    fn save_network_group(
+        &mut self,
+        network_id: i64,
+        group_name: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let normalized = group_name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let old_net = self.networks.iter().find(|n| n.id == network_id).cloned();
+        if let Some(inp) = self.network_group_inputs.get(&network_id) {
+            let next_val = normalized.clone().unwrap_or_default();
+            inp.update(cx, |i, cx| i.set_value(next_val, cx));
+        }
+
+        let backend = self.backend.clone();
+        let req_group = normalized.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    backend.dispatch_blocking(IpcRequest::SetNetworkGroup {
+                        network_id,
+                        group_name: req_group,
+                    })
+                })
+                .await;
+
+            let _ = this.update(cx, |state, cx| match res {
+                Ok(IpcResponse::Error { message }) => {
+                    state.show_toast(format!("Rename failed: {message}"), true, cx);
+                }
+                Ok(_) => {
+                    if let Some(old) = old_net {
+                        if state.selected_network.as_deref() == Some(old.effective_name.as_str()) {
+                            state.selected_network =
+                                Some(normalized.clone().unwrap_or(old.display_name));
+                        }
+                    }
+                    state.refresh_status_and_meta(cx);
+                    state.refresh_active_tab_data(cx);
+                    let msg = match normalized {
+                        Some(g) => format!("Grouped network under \"{g}\""),
+                        None => "Reset network to Windows name".to_string(),
+                    };
+                    state.show_toast(msg, false, cx);
+                }
+                Err(err) => {
+                    state.show_toast(format!("Rename failed: {err}"), true, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Renders crisp GPU-shadowed floating popovers via `deferred(...)` + `occlude()`
     /// (zero clipping or black-box bugs on top of live canvases!).
     fn render_active_popover(&self, p: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
         let which = self.open_popover?;
         let is_dark = self.theme.is_dark();
 
-        let (top, left, panel): (f32, f32, AnyElement) = match which {
-            OpenPopover::BrandMenu => (52.0, 12.0, self.render_brand_menu_card(p, is_dark, cx)),
-            OpenPopover::Network => (104.0, 240.0, self.render_network_menu_card(p, is_dark, cx)),
+        let positioned: AnyElement = match which {
+            OpenPopover::BrandMenu => div()
+                .absolute()
+                .top(px(52.0))
+                .left(px(12.0))
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(self.render_brand_menu_card(p, is_dark, cx))
+                .into_any_element(),
+            OpenPopover::Network => {
+                let left_x = if self.active_tab == MainTab::Usage {
+                    12.0
+                } else {
+                    240.0
+                };
+                div()
+                    .absolute()
+                    .top(px(106.0))
+                    .left(px(left_x))
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(self.render_network_menu_card(p, is_dark, cx))
+                    .into_any_element()
+            }
             OpenPopover::Scale => {
                 let left_x = if self.sub_filter == SubFilter::All {
                     12.0
                 } else {
                     274.0
                 };
-                (144.0, left_x, self.render_scale_menu_card(p, is_dark, cx))
+                div()
+                    .absolute()
+                    .top(px(144.0))
+                    .left(px(left_x))
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(self.render_scale_menu_card(p, is_dark, cx))
+                    .into_any_element()
             }
+            OpenPopover::UsageCalendar => div()
+                .absolute()
+                .top(px(106.0))
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(self.render_usage_calendar_card(p, is_dark, cx)),
+                )
+                .into_any_element(),
+            OpenPopover::UsagePeriodMode => div()
+                .absolute()
+                .top(px(106.0))
+                .right(px(12.0))
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(self.render_usage_period_mode_card(p, is_dark, cx))
+                .into_any_element(),
+            OpenPopover::UsageScope => div()
+                .absolute()
+                .top(px(148.0))
+                .left(px(14.0))
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(self.render_usage_scope_card(p, is_dark, cx))
+                .into_any_element(),
+            OpenPopover::UsageDirection => div()
+                .absolute()
+                .top(px(148.0))
+                .left(px(94.0))
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(self.render_usage_direction_card(p, is_dark, cx))
+                .into_any_element(),
         };
 
         let overlay = deferred(
@@ -1985,18 +2278,12 @@ impl NetpaneRoot {
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
                         this.open_popover = None;
+                        this.network_managing = false;
+                        this.cal_custom_draft_start = None;
                         cx.notify();
                     }),
                 )
-                .child(
-                    div()
-                        .absolute()
-                        .top(px(top))
-                        .left(px(left))
-                        .occlude()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(panel),
-                ),
+                .child(positioned),
         )
         .with_priority(10)
         .into_any_element();
@@ -2050,6 +2337,7 @@ impl NetpaneRoot {
                 p.text_primary,
                 cx.listener(|this, _, _, cx| {
                     this.theme = this.theme.toggle();
+                    this.sync_input_themes(cx);
                     this.open_popover = None;
                     cx.notify();
                 }),
@@ -2194,6 +2482,10 @@ impl NetpaneRoot {
         is_dark: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if self.network_managing {
+            return self.render_network_manager_card(p, is_dark, cx);
+        }
+
         let mut grouped: Vec<(String, NetworkAdapterKind, u64, bool, usize)> = Vec::new();
         let mut total_all: u64 = 0;
         for net in &self.networks {
@@ -2216,8 +2508,55 @@ impl NetpaneRoot {
         }
         grouped.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| b.2.cmp(&a.2)));
 
+        let mut header = div()
+            .px(px(8.0))
+            .py(px(4.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.text_muted)
+                    .child("Filter by Network"),
+            );
+
+        if !self.networks.is_empty() {
+            header = header.child(
+                div()
+                    .id("net-open-manager")
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(p.bg_hover))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_network_manager(cx);
+                    }))
+                    .child(
+                        svg()
+                            .path(Icon::SlidersHorizontal.path())
+                            .size(px(11.0))
+                            .text_color(p.accent_blue),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.accent_blue)
+                            .child("Group / Rename"),
+                    ),
+            );
+        }
+
         let mut card = div()
-            .w(px(276.0))
+            .w(px(292.0))
             .p(px(6.0))
             .rounded(px(10.0))
             .bg(p.bg_header)
@@ -2227,15 +2566,7 @@ impl NetpaneRoot {
             .flex()
             .flex_col()
             .gap(px(2.0))
-            .child(
-                div()
-                    .px(px(8.0))
-                    .py(px(4.0))
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.text_muted)
-                    .child("Filter by Network"),
-            );
+            .child(header);
 
         let all_sel = self.selected_network.is_none();
         card = card.child(self.network_menu_row(
@@ -2249,7 +2580,7 @@ impl NetpaneRoot {
             cx.listener(|this, _, _, cx| {
                 this.selected_network = None;
                 this.open_popover = None;
-                this.refresh_graph(cx);
+                this.refresh_active_tab_data(cx);
                 cx.notify();
             }),
         ));
@@ -2273,13 +2604,195 @@ impl NetpaneRoot {
                 cx.listener(move |this, _, _, cx| {
                     this.selected_network = Some(chosen.clone());
                     this.open_popover = None;
-                    this.refresh_graph(cx);
+                    this.refresh_active_tab_data(cx);
                     cx.notify();
                 }),
             ));
         }
 
         card.into_any_element()
+    }
+
+    fn render_network_manager_card(
+        &self,
+        p: Palette,
+        is_dark: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut list = div()
+            .id("net-mgr-list")
+            .max_h(px(260.0))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(8.0));
+
+        for net in &self.networks {
+            let net_id = net.id;
+            let has_group = net.group_name.is_some();
+            let input_entity = self.network_group_inputs.get(&net_id).cloned();
+
+            let mut row_inputs = div().flex().flex_row().items_center().gap(px(4.0));
+            if let Some(inp) = input_entity.clone() {
+                row_inputs = row_inputs.child(div().flex_1().min_w_0().child(inp));
+            }
+            row_inputs = row_inputs.child(
+                div()
+                    .id(("net-save", net_id as usize))
+                    .size(px(30.0))
+                    .flex_shrink_0()
+                    .rounded(px(6.0))
+                    .bg(p.accent_blue)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|s| s.opacity(0.9))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let val = this
+                            .network_group_inputs
+                            .get(&net_id)
+                            .map(|e| e.read(cx).value().to_string());
+                        this.save_network_group(net_id, val, cx);
+                    }))
+                    .child(
+                        svg()
+                            .path(Icon::Check.path())
+                            .size(px(13.0))
+                            .text_color(gpui::white()),
+                    ),
+            );
+            if has_group {
+                row_inputs = row_inputs.child(
+                    div()
+                        .id(("net-reset", net_id as usize))
+                        .size(px(30.0))
+                        .flex_shrink_0()
+                        .rounded(px(6.0))
+                        .bg(p.bg_canvas)
+                        .border_1()
+                        .border_color(p.border_subtle)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(p.bg_hover))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.save_network_group(net_id, None, cx);
+                        }))
+                        .child(
+                            svg()
+                                .path(Icon::RotateCcw.path())
+                                .size(px(12.5))
+                                .text_color(p.text_secondary),
+                        ),
+                );
+            }
+
+            list = list.child(
+                div()
+                    .p(px(8.0))
+                    .rounded(px(7.0))
+                    .bg(p.bg_panel)
+                    .border_1()
+                    .border_color(p.border_subtle)
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                svg()
+                                    .path(adapter_icon(net.adapter_kind).path())
+                                    .size(px(12.5))
+                                    .text_color(p.text_secondary),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text_primary)
+                                    .child(net.display_name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(p.bg_hover)
+                                    .text_size(px(10.0))
+                                    .text_color(p.text_secondary)
+                                    .child(adapter_label(net.adapter_kind)),
+                            )
+                            .when(net.is_current, |d| {
+                                d.child(div().size(px(6.0)).rounded_full().bg(p.success))
+                            }),
+                    )
+                    .child(row_inputs),
+            );
+        }
+
+        div()
+            .w(px(332.0))
+            .p(px(10.0))
+            .rounded(px(10.0))
+            .bg(p.bg_header)
+            .border_1()
+            .border_color(p.border_strong)
+            .shadow(elev_menu(is_dark))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_primary)
+                            .child("Group & Rename Networks"),
+                    )
+                    .child(
+                        div()
+                            .id("net-mgr-done")
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(5.0))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(p.bg_hover))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.network_managing = false;
+                                cx.notify();
+                            }))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.accent_blue)
+                            .child("Done"),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(p.text_muted)
+                    .child(
+                        "Give your Wi-Fi and Ethernet cable the same group name (e.g. Home Network) to combine their usage.",
+                    ),
+            )
+            .child(list)
+            .into_any_element()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2455,7 +2968,17 @@ fn adapter_icon(kind: NetworkAdapterKind) -> Icon {
     match kind {
         NetworkAdapterKind::Wifi => Icon::Wifi,
         NetworkAdapterKind::Ethernet => Icon::Cable,
-        _ => Icon::Network,
+        NetworkAdapterKind::Cellular => Icon::Smartphone,
+        NetworkAdapterKind::Other => Icon::Network,
+    }
+}
+
+fn adapter_label(kind: NetworkAdapterKind) -> &'static str {
+    match kind {
+        NetworkAdapterKind::Wifi => "Wi-Fi",
+        NetworkAdapterKind::Ethernet => "Ethernet",
+        NetworkAdapterKind::Cellular => "Mobile",
+        NetworkAdapterKind::Other => "Network",
     }
 }
 
@@ -2496,17 +3019,15 @@ impl Render for NetpaneRoot {
 
         let body: AnyElement = match self.active_tab {
             MainTab::Graph => self.render_graph_tab(p, now, cx),
+            MainTab::Usage => self.render_usage_tab(p, cx),
             other => {
                 let stage_hint = match other {
-                    MainTab::Usage => {
-                        "Stage 3: Donut ring, Calendar picker, Network grouping, Quota & Export"
-                    }
                     MainTab::Firewall => {
                         "Stage 4: Hero wave, 3-way segmented mode switch, Profiles & Ask prompts"
                     }
                     MainTab::Things => "Stage 5: Connected Network Details card & LAN device table",
                     MainTab::Alerts => "Stage 5: Grouped security alerts timeline & calm toasts",
-                    MainTab::Graph => "",
+                    _ => "",
                 };
                 div()
                     .flex_1()
@@ -2573,6 +3094,42 @@ impl Render for NetpaneRoot {
 
         if let Some(popover) = self.render_active_popover(p, cx) {
             root = root.child(popover);
+        }
+
+        if let Some(quota_modal) = self.render_quota_modal(p, self.theme.is_dark(), cx) {
+            root = root.child(quota_modal);
+        }
+
+        if let Some((_, ref msg, is_err)) = self.toast {
+            let toast_col = if is_err { p.danger_text } else { p.success };
+            root = root.child(
+                deferred(
+                    div()
+                        .absolute()
+                        .bottom(px(16.0))
+                        .right(px(16.0))
+                        .px(px(12.0))
+                        .py(px(8.0))
+                        .rounded(px(8.0))
+                        .bg(p.bg_header)
+                        .border_1()
+                        .border_color(if is_err { p.badge_red } else { p.border_strong })
+                        .shadow(elev_menu(self.theme.is_dark()))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(div().size(px(7.0)).rounded_full().bg(toast_col))
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_primary)
+                                .child(msg.clone()),
+                        ),
+                )
+                .with_priority(30),
+            );
         }
 
         root

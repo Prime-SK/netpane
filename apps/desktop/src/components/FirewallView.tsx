@@ -11,12 +11,14 @@ import {
   ShieldAlert,
   ShieldCheck,
   ShieldQuestion,
+  Sparkles,
 } from "lucide-react";
 import {
   FirewallAction,
   FirewallAppRow,
   FirewallMode,
   FirewallSnapshot,
+  VirusTotalReport,
 } from "../api/netpaneApi";
 import { formatBytes, GraphSample } from "../data/previewData";
 import {
@@ -33,11 +35,14 @@ interface FirewallViewProps {
   baseStartTs: number;
   baseEndTs: number;
   paused: boolean;
+  vtApiKey: string;
   onToggleEnabled: (enabled: boolean) => void;
   onModeChange: (mode: FirewallMode) => void;
   onSwitchProfile: (profileId: number) => void;
   onCreateProfile: (name: string, mode: FirewallMode) => void;
   onToggleAppRule: (appId: number, action: FirewallAction) => void;
+  onCheckVirusTotal: (appId: number) => Promise<VirusTotalReport | null>;
+  onOpenSettings: () => void;
 }
 
 export function FirewallView({
@@ -48,11 +53,14 @@ export function FirewallView({
   baseStartTs,
   baseEndTs,
   paused,
+  vtApiKey,
   onToggleEnabled,
   onModeChange,
   onSwitchProfile,
   onCreateProfile,
   onToggleAppRule,
+  onCheckVirusTotal,
+  onOpenSettings,
 }: FirewallViewProps) {
   const [profileMenuOpen, setProfileMenuOpen] = useState(false);
   const [newProfileName, setNewProfileName] = useState("");
@@ -60,6 +68,8 @@ export function FirewallView({
   const [filterKind, setFilterKind] = useState<"all" | "blocked" | "active">("all");
   const [expandedAppId, setExpandedAppId] = useState<number | null>(null);
   const [showInactive, setShowInactive] = useState(true);
+  const [vtResults, setVtResults] = useState<Record<number, VirusTotalReport>>({});
+  const [vtLoadingId, setVtLoadingId] = useState<number | null>(null);
   const stripCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const samplesRef = useRef(liveSamples);
   samplesRef.current = liveSamples;
@@ -192,10 +202,27 @@ export function FirewallView({
     setProfileMenuOpen(false);
   };
 
+  const handleVtLookup = async (appId: number) => {
+    if (!vtApiKey.trim()) {
+      onOpenSettings();
+      return;
+    }
+    setVtLoadingId(appId);
+    try {
+      const rep = await onCheckVirusTotal(appId);
+      if (rep) {
+        setVtResults((prev) => ({ ...prev, [appId]: rep }));
+      }
+    } finally {
+      setVtLoadingId(null);
+    }
+  };
+
   const renderRow = (app: FirewallAppRow) => {
     const isExpanded = expandedAppId === app.app_id;
     const primaryHost = app.recent_hosts[0];
     const extraHosts = Math.max(0, app.recent_hosts.length - 1);
+    const vt = vtResults[app.app_id];
 
     return (
       <Fragment key={app.app_id}>
@@ -269,21 +296,54 @@ export function FirewallView({
           </td>
         </tr>
 
-        {isExpanded && app.recent_hosts.length > 0 && (
+        {isExpanded && (
           <tr className="fw-expand-row">
             <td />
             <td colSpan={4}>
               <div className="fw-expand-box">
-                <div style={{ fontSize: 11, color: "var(--text-muted)", marginBottom: 6 }}>
-                  {app.exe_path} {app.publisher ? `• ${app.publisher}` : ""}
+                <div className="fw-expand-top">
+                  <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                    {app.exe_path} {app.publisher ? `• ${app.publisher}` : ""}
+                  </div>
+                  <div className="vt-row">
+                    {vt ? (
+                      <span
+                        className={`vt-badge ${vt.malicious > 0 ? "danger" : vt.found ? "clean" : "neutral"}`}
+                        title={vt.message ?? vt.sha256}
+                      >
+                        {vt.message
+                          ? vt.message
+                          : vt.found
+                            ? `VirusTotal: ${vt.malicious} malicious / ${vt.malicious + vt.suspicious + vt.harmless + vt.undetected} engines`
+                            : "VirusTotal: Hash not seen yet"}
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        className="vt-btn"
+                        disabled={vtLoadingId === app.app_id}
+                        title="Manual SHA-256 hash check using your own VirusTotal API key (never uploads files)"
+                        onClick={() => void handleVtLookup(app.app_id)}
+                      >
+                        <Sparkles size={11} />
+                        {vtLoadingId === app.app_id
+                          ? "Checking hash..."
+                          : vtApiKey.trim()
+                            ? "Check SHA-256 on VirusTotal"
+                            : "Set VirusTotal API Key"}
+                      </button>
+                    )}
+                  </div>
                 </div>
-                <div className="fw-host-chips">
-                  {app.recent_hosts.map((host) => (
-                    <span key={host} className="fw-host-chip">
-                      {host}
-                    </span>
-                  ))}
-                </div>
+                {app.recent_hosts.length > 0 && (
+                  <div className="fw-host-chips">
+                    {app.recent_hosts.map((host) => (
+                      <span key={host} className="fw-host-chip">
+                        {host}
+                      </span>
+                    ))}
+                  </div>
+                )}
               </div>
             </td>
           </tr>

@@ -9,18 +9,18 @@ use anyhow::Result;
 use chrono::Utc;
 use directories::ProjectDirs;
 use netpane_core_model::{
-    AppUsageRow, AskDecision, CaptureMode, DaemonEvent, DaemonStatus, ExportFormat, FirewallAction,
-    FirewallMode, FirewallSnapshot, IpcRequest, IpcResponse, PendingConnection, ProtocolKind,
-    TrafficSample, TrafficTick,
+    AlertEvent, AlertKind, AlertSeverity, AppUsageRow, AskDecision, CaptureMode, DaemonEvent,
+    DaemonStatus, ExportFormat, FirewallAction, FirewallMode, FirewallSnapshot, IpcRequest,
+    IpcResponse, PendingConnection, ProtocolKind, TrafficSample, TrafficTick, VirusTotalReport,
 };
 use netpane_detector::{
     BandwidthQuotaDetector, BinaryChangeDetector, FirstAccessDetector, LanScanObservation,
     LanSecurityDetector, SystemIntegrityDetector,
 };
-use netpane_geoip::OfflineGeoResolver;
+use netpane_geoip::{LocalThreatList, OfflineGeoResolver};
 use netpane_platform_traits::{RawTrafficEvent, TrafficCollector};
 use netpane_platform_windows::{
-    detect_active_network, is_protected_from_blocking, scan_local_network,
+    detect_active_network, is_protected_from_blocking, lookup_virustotal_hash, scan_local_network,
     snapshot_system_integrity, DnsCache, NativeWfpController, WindowsEtwCollector,
     WindowsProcessInspector,
 };
@@ -46,6 +46,9 @@ pub struct NetpaneEngine {
     inspector: Arc<WindowsProcessInspector>,
     dns: Arc<DnsCache>,
     geo: Arc<OfflineGeoResolver>,
+    threat_list: Arc<LocalThreatList>,
+    threat_guard_enabled: Arc<AtomicBool>,
+    alerted_threats: Arc<Mutex<HashSet<String>>>,
     first_access: Arc<Mutex<FirstAccessDetector>>,
     binary_change: Arc<Mutex<BinaryChangeDetector>>,
     integrity: Arc<Mutex<SystemIntegrityDetector>>,
@@ -78,12 +81,23 @@ impl NetpaneEngine {
     /// collector (auto-selecting Elevated ETW or Standard IP Helper fallback), and spawns
     /// the 1-second aggregator + 15-second system integrity watcher loops.
     pub async fn start(db_path: PathBuf) -> Result<Arc<Self>> {
-        let storage = Storage::open(&db_path)?;
+        let mut storage = Storage::open(&db_path)?;
+        let data_dir = db_path.parent().map(PathBuf::from);
+        let geo_csv = data_dir.as_ref().map(|d| d.join("geoip-country.csv"));
+        let threat_txt = data_dir.as_ref().map(|d| d.join("threat-list.txt"));
+        let geo = Arc::new(OfflineGeoResolver::load_optional(geo_csv.as_deref()));
+        let threat_list = Arc::new(LocalThreatList::load_optional(threat_txt.as_deref()));
+
+        let geo_ref = Arc::clone(&geo);
+        let _ = storage.backfill_host_countries(|ip_str, host| {
+            let ip = ip_str.parse::<IpAddr>().ok()?;
+            geo_ref.lookup_with_host(ip, host).country_code
+        });
+
         let dns = Arc::new(DnsCache::new());
         let collector = Arc::new(WindowsEtwCollector::new(dns.clone()));
         let wfp = Arc::new(NativeWfpController::new());
         let inspector = Arc::new(WindowsProcessInspector::new());
-        let geo = Arc::new(OfflineGeoResolver);
         let first_access = Arc::new(Mutex::new(FirstAccessDetector::default()));
         let binary_change = Arc::new(Mutex::new(BinaryChangeDetector::default()));
         let integrity = Arc::new(Mutex::new(SystemIntegrityDetector::default()));
@@ -100,6 +114,9 @@ impl NetpaneEngine {
             inspector,
             dns,
             geo,
+            threat_list,
+            threat_guard_enabled: Arc::new(AtomicBool::new(true)),
+            alerted_threats: Arc::new(Mutex::new(HashSet::new())),
             first_access,
             binary_change,
             integrity,
@@ -438,6 +455,35 @@ impl NetpaneEngine {
                 self.incognito.store(enabled, Ordering::SeqCst);
                 tracing::info!(enabled, "Updated Incognito mode");
                 IpcResponse::Ack
+            }
+            IpcRequest::SetThreatGuardEnabled { enabled } => {
+                self.threat_guard_enabled.store(enabled, Ordering::SeqCst);
+                IpcResponse::Ack
+            }
+            IpcRequest::CheckVirusTotal { app_id, api_key } => {
+                let sha_opt = self
+                    .storage
+                    .lock()
+                    .ok()
+                    .and_then(|s| s.get_app_sha256(app_id).ok().flatten());
+                match sha_opt {
+                    Some(sha256) => {
+                        let report = lookup_virustotal_hash(&sha256, &api_key);
+                        IpcResponse::VirusTotal(report)
+                    }
+                    None => IpcResponse::VirusTotal(VirusTotalReport {
+                        sha256: String::new(),
+                        found: false,
+                        malicious: 0,
+                        suspicious: 0,
+                        harmless: 0,
+                        undetected: 0,
+                        permalink: String::new(),
+                        message: Some(
+                            "Executable SHA-256 hash not recorded for this app".to_string(),
+                        ),
+                    }),
+                }
             }
             IpcRequest::SetAlertsSnoozed { snoozed } => {
                 self.alerts_snoozed.store(snoozed, Ordering::SeqCst);
@@ -870,8 +916,43 @@ impl NetpaneEngine {
                 let meta = self.inspector.resolve_pid_cached(key.pid);
                 let parsed_ip = key.remote_ip.parse::<IpAddr>().ok();
                 let hostname = parsed_ip.and_then(|ip| self.dns.lookup(ip));
-                let country = parsed_ip.and_then(|ip| self.geo.lookup(ip).country_code);
+                let country = parsed_ip.and_then(|ip| {
+                    self.geo
+                        .lookup_with_host(ip, hostname.as_deref())
+                        .country_code
+                });
                 let target_label = hostname.as_deref().unwrap_or(&key.remote_ip);
+
+                if !is_incognito && self.threat_guard_enabled.load(Ordering::Relaxed) {
+                    if let Some(reason) = self.threat_list.check(parsed_ip, hostname.as_deref()) {
+                        let dedup_key = format!("{}:{target_label}", meta.exe_path.to_lowercase());
+                        if self
+                            .alerted_threats
+                            .lock()
+                            .map(|mut s| s.insert(dedup_key))
+                            .unwrap_or(false)
+                        {
+                            let mut alert = AlertEvent {
+                                id: 0,
+                                created_at: Utc::now(),
+                                severity: AlertSeverity::Critical,
+                                kind: AlertKind::SuspiciousHost,
+                                title: format!(
+                                    "{} contacted flagged host {target_label}",
+                                    meta.display_name
+                                ),
+                                detail: format!("{reason} • App: {}", meta.exe_path),
+                                app_id: None,
+                                host_id: None,
+                                is_read: false,
+                            };
+                            if let Ok(alert_id) = store.insert_alert(&alert) {
+                                alert.id = alert_id;
+                                new_alerts.push(alert);
+                            }
+                        }
+                    }
+                }
 
                 let Ok(outcome) = store.upsert_app(
                     &meta.exe_path,

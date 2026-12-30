@@ -14,6 +14,7 @@ pub mod network;
 pub mod pipe;
 pub mod process;
 pub mod security;
+pub mod virustotal;
 pub mod wfp;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,6 +33,7 @@ pub use lan::{scan_local_network, LanScanResult};
 pub use network::{detect_active_network, DetectedNetwork};
 pub use process::{is_process_elevated, WindowsProcessInspector};
 pub use security::snapshot_system_integrity;
+pub use virustotal::lookup_virustotal_hash;
 pub use wfp::{is_protected_from_blocking, NativeWfpController};
 
 /// Dual-mode Windows collector:

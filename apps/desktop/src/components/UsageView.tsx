@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { AppWindow, BellPlus, Download, Globe, Home } from "lucide-react";
+import { AppWindow, BellPlus, Download } from "lucide-react";
 import {
   AppUsageRow,
   ExportFormat,
@@ -10,6 +10,7 @@ import {
   TrafficDirection,
 } from "../api/netpaneApi";
 import { formatBytes } from "../data/previewData";
+import { CountryFlag } from "./CountryFlag";
 
 interface UsageViewProps {
   totalIn: number;
@@ -323,11 +324,7 @@ export function UsageView({
           <div key={`${host.host_id}-${host.label}`} className="usage-row" title={host.ip_addr}>
             <div className="usage-row-top">
               <span className="row-with-icon">
-                {host.is_lan ? (
-                  <Home size={13} className="app-ico-fallback" />
-                ) : (
-                  <Globe size={13} className="app-ico-fallback" />
-                )}
+                <CountryFlag code={host.country_code} isLan={host.is_lan} />
                 <span className="usage-row-label">{host.label}</span>
               </span>
               <span className="row-right-meta tabular">

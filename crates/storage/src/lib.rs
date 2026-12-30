@@ -700,6 +700,59 @@ impl Storage {
         Ok(out)
     }
 
+    /// Backfills `country_code` for existing remote hosts where it is currently `NULL`.
+    pub fn backfill_host_countries<F>(&mut self, mut lookup: F) -> Result<usize>
+    where
+        F: FnMut(&str, Option<&str>) -> Option<String>,
+    {
+        let missing: Vec<(i64, String, String)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, ip_addr, hostname FROM hosts WHERE is_lan = 0 AND country_code IS NULL",
+            )?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            rows
+        };
+
+        if missing.is_empty() {
+            return Ok(0);
+        }
+
+        let mut updated = 0usize;
+        let tx = self.conn.transaction()?;
+        {
+            let mut upd = tx.prepare_cached("UPDATE hosts SET country_code = ?1 WHERE id = ?2")?;
+            for (id, ip, host) in missing {
+                let host_opt = if host.is_empty() {
+                    None
+                } else {
+                    Some(host.as_str())
+                };
+                if let Some(cc) = lookup(&ip, host_opt) {
+                    upd.execute(params![cc, id])?;
+                    updated += 1;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Returns the stored SHA-256 hex digest for `app_id` (used for opt-in VirusTotal lookups).
+    pub fn get_app_sha256(&self, app_id: i64) -> Result<Option<String>> {
+        let hash = self
+            .conn
+            .query_row(
+                "SELECT sha256 FROM apps WHERE id = ?1",
+                params![app_id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .ok()
+            .flatten();
+        Ok(hash)
+    }
+
     /// Exports usage summary for `range` as pretty JSON.
     pub fn export_usage_json(
         &self,

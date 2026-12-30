@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Pause, Play, Radio } from "lucide-react";
 import { formatBytes, formatClock, GraphSample } from "../data/previewData";
+import { CountryFlag } from "./CountryFlag";
 import {
   computeTimelineBounds,
   drawSmoothTrafficWave,
@@ -19,6 +20,8 @@ interface TrafficCanvasProps {
   onTogglePause: () => void;
   selectedAppLabel: string;
   topHostLabel: string;
+  topHostCountry?: string | null;
+  topHostIsLan?: boolean;
   isZoomed: boolean;
   onResetZoom: () => void;
 }
@@ -42,6 +45,8 @@ export function TrafficCanvas({
   onTogglePause,
   selectedAppLabel,
   topHostLabel,
+  topHostCountry,
+  topHostIsLan,
   isZoomed,
   onResetZoom,
 }: TrafficCanvasProps) {
@@ -365,6 +370,9 @@ export function TrafficCanvas({
         </span>
         <span className="summary-item summary-ellipsis">{selectedAppLabel}</span>
         <span className="summary-item summary-ellipsis" style={{ color: "var(--text-muted)" }}>
+          {(topHostCountry || topHostIsLan) && (
+            <CountryFlag code={topHostCountry} isLan={topHostIsLan} />
+          )}
           {topHostLabel}
         </span>
         <span className="summary-hint">Drag on graph to inspect slice</span>

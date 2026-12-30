@@ -1,14 +1,18 @@
 import { useEffect, useRef, useState } from "react";
 import { Pause, Play, Radio } from "lucide-react";
 import { formatBytes, formatClock, GraphSample } from "../data/previewData";
+import {
+  computeTimelineBounds,
+  drawSmoothTrafficWave,
+  formatAxisTick,
+  pickTickStep,
+  prefersReducedMotion,
+} from "../utils/timelineMath";
 
 interface TrafficCanvasProps {
   samples: GraphSample[];
-  /** Width of each bucket in seconds (used to pad right edge smoothly). */
   bucketSecs: number;
-  /** Visible time window duration in seconds. */
   windowSpanSecs: number;
-  /** Static visible start/end when zoomed or paused. */
   viewStartTs: number;
   viewEndTs: number;
   paused: boolean;
@@ -27,20 +31,6 @@ const SCALE_PRESETS: { label: string; bytes: number | null }[] = [
   { label: "5 MB", bytes: 5 * 1024 * 1024 },
   { label: "25 MB", bytes: 25 * 1024 * 1024 },
 ];
-
-/** Picks clean human-friendly clock tick spacing (20s, 30s, 1m, 5m, 15m, 1h, 6h, 1d...). */
-function pickTickStep(spanSecs: number, widthPx: number): number {
-  const targetTicks = Math.max(3, Math.floor(widthPx / 135));
-  const raw = spanSecs / targetTicks;
-  const niceSteps = [
-    10, 15, 20, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 14_400, 21_600, 43_200, 86_400,
-    259_200, 604_800,
-  ];
-  for (const s of niceSteps) {
-    if (s >= raw) return s;
-  }
-  return 604_800;
-}
 
 export function TrafficCanvas({
   samples,
@@ -64,7 +54,6 @@ export function TrafficCanvas({
     rightTs: viewEndTs,
   });
 
-  // Smooth exponential Y-axis ceiling so vertical scale never jerks abruptly during live scrolling
   const smoothMaxRef = useRef<number>(50_000);
 
   const autoMax = Math.max(
@@ -83,6 +72,7 @@ export function TrafficCanvas({
   const sumIn = sliceSamples.reduce((acc, s) => acc + s.bytesIn, 0) * bucketSecs;
   const sumOut = sliceSamples.reduce((acc, s) => acc + s.bytesOut, 0) * bucketSecs;
 
+  // Refs prevent React re-renders inside the 60 FPS animation loop (animation-performance rule)
   const samplesRef = useRef(samples);
   samplesRef.current = samples;
   const selectionRef = useRef(selectionTs);
@@ -115,7 +105,8 @@ export function TrafficCanvas({
       const h = rect.height;
       const topPad = 36;
       const bottomPad = 24;
-      const plotH = h - topPad - bottomPad;
+      const bottomY = h - bottomPad;
+      const plotH = bottomY - topPad;
 
       const pts = samplesRef.current;
       const {
@@ -125,19 +116,15 @@ export function TrafficCanvas({
         bucketSecs: stepSecs,
       } = viewBoundsRef.current;
 
-      // In live mode, continuously advance the right edge using real wall-clock time at 60 FPS,
-      // trailing by 1 bucket duration so freshly completed buckets glide in seamlessly from the right!
-      let rightTs = staticEnd;
-      let leftTs = staticStart;
-      if (liveMode) {
-        const wallNow = Date.now() / 1000;
-        const maxAllowedRight = staticEnd + Math.max(1.5, stepSecs);
-        rightTs = Math.min(maxAllowedRight, wallNow - stepSecs);
-        leftTs = rightTs - spanSecs;
-      }
+      const { leftTs, rightTs } = computeTimelineBounds(
+        staticStart,
+        staticEnd,
+        spanSecs,
+        stepSecs,
+        liveMode,
+      );
       activeBoundsRef.current = { leftTs, rightTs };
 
-      // Smoothly ease Y-axis ceiling to avoid jarring vertical jumps
       const desiredPeak = targetMaxRef.current;
       if (fixedScale !== null || !liveMode) {
         smoothMaxRef.current = desiredPeak;
@@ -148,8 +135,11 @@ export function TrafficCanvas({
 
       ctx.clearRect(0, 0, w, h);
 
+      const visibleSpan = Math.max(1, rightTs - leftTs);
+      const xForTs = (ts: number) => ((ts - leftTs) / visibleSpan) * w;
+
       // Subtle horizontal gridlines
-      ctx.strokeStyle = "rgba(255,255,255,0.06)";
+      ctx.strokeStyle = "rgba(255,255,255,0.055)";
       ctx.lineWidth = 1;
       for (const ratio of [0.25, 0.5, 0.75]) {
         const y = Math.round(topPad + plotH * ratio) + 0.5;
@@ -159,81 +149,69 @@ export function TrafficCanvas({
         ctx.stroke();
       }
 
-      const visibleSpan = Math.max(1, rightTs - leftTs);
-      const xForTs = (ts: number) => ((ts - leftTs) / visibleSpan) * w;
+      // Gliding vertical thin time gridlines + axis timestamps (move in lockstep with the wave!)
+      const tickStep = pickTickStep(visibleSpan, w, 130);
+      const firstTick = Math.ceil(leftTs / tickStep) * tickStep;
+      ctx.fillStyle = "#868692";
+      ctx.font = "10.5px Segoe UI, sans-serif";
 
-      const drawSmoothWave = (
-        getVal: (s: GraphSample) => number,
-        topColor: string,
-        bottomColor: string,
-        strokeColor: string,
-      ) => {
-        if (pts.length < 2) return;
-        const coords = pts.map((s) => ({
-          x: xForTs(s.ts),
-          y: h - bottomPad - Math.min(1, getVal(s) / peak) * plotH,
-        }));
+      for (let t = firstTick; t <= rightTs; t += tickStep) {
+        const x = xForTs(t);
+        if (x < 0 || x > w) continue;
 
-        ctx.save();
+        ctx.strokeStyle = "rgba(255,255,255,0.045)";
         ctx.beginPath();
-        ctx.rect(0, 0, w, h - bottomPad);
-        ctx.clip();
-
-        const grad = ctx.createLinearGradient(0, topPad, 0, h - bottomPad);
-        grad.addColorStop(0, topColor);
-        grad.addColorStop(1, bottomColor);
-
-        ctx.beginPath();
-        ctx.moveTo(coords[0].x, h - bottomPad);
-        ctx.lineTo(coords[0].x, coords[0].y);
-        for (let i = 0; i < coords.length - 1; i++) {
-          const curr = coords[i];
-          const next = coords[i + 1];
-          const midX = (curr.x + next.x) / 2;
-          const midY = (curr.y + next.y) / 2;
-          ctx.quadraticCurveTo(curr.x, curr.y, midX, midY);
-        }
-        const last = coords[coords.length - 1];
-        ctx.lineTo(last.x, last.y);
-        ctx.lineTo(last.x, h - bottomPad);
-        ctx.closePath();
-        ctx.fillStyle = grad;
-        ctx.fill();
-
-        ctx.beginPath();
-        ctx.moveTo(coords[0].x, coords[0].y);
-        for (let i = 0; i < coords.length - 1; i++) {
-          const curr = coords[i];
-          const next = coords[i + 1];
-          const midX = (curr.x + next.x) / 2;
-          const midY = (curr.y + next.y) / 2;
-          ctx.quadraticCurveTo(curr.x, curr.y, midX, midY);
-        }
-        ctx.lineTo(last.x, last.y);
-        ctx.strokeStyle = strokeColor;
-        ctx.lineWidth = 1.4;
+        ctx.moveTo(x, 0);
+        ctx.lineTo(x, bottomY + 4);
         ctx.stroke();
 
-        ctx.restore();
-      };
+        const label = formatAxisTick(t, visibleSpan);
+        const tw = ctx.measureText(label).width;
+        if (x - tw / 2 > 4 && x + tw / 2 < w - 4) {
+          ctx.fillText(label, x - tw / 2, h - 6);
+        }
+      }
+
+      // Crisp plot baseline
+      ctx.strokeStyle = "rgba(255,255,255,0.07)";
+      ctx.beginPath();
+      ctx.moveTo(0, bottomY + 0.5);
+      ctx.lineTo(w, bottomY + 0.5);
+      ctx.stroke();
 
       // Incoming (bright golden-amber)
-      drawSmoothWave(
+      drawSmoothTrafficWave(
+        ctx,
+        pts,
         (s) => s.bytesIn,
+        xForTs,
+        w,
+        topPad,
+        bottomY,
+        peak,
         "rgba(245, 200, 20, 0.92)",
         "rgba(165, 132, 16, 0.34)",
         "rgba(253, 224, 71, 0.95)",
+        1.4,
       );
 
       // Outgoing (vivid crimson-magenta)
-      drawSmoothWave(
+      drawSmoothTrafficWave(
+        ctx,
+        pts,
         (s) => s.bytesOut,
+        xForTs,
+        w,
+        topPad,
+        bottomY,
+        peak,
         "rgba(225, 36, 98, 0.86)",
         "rgba(218, 72, 42, 0.45)",
         "rgba(251, 113, 133, 0.9)",
+        1.4,
       );
 
-      // Click-and-drag translucent green selection band (tracks smoothly with timestamps!)
+      // Click-and-drag translucent green selection band
       const sel = selectionRef.current;
       if (sel) {
         const lo = Math.min(sel[0], sel[1]);
@@ -245,13 +223,13 @@ export function TrafficCanvas({
 
         if (clampedX2 > clampedX1) {
           ctx.fillStyle = "rgba(34, 155, 76, 0.30)";
-          ctx.fillRect(clampedX1, 0, Math.max(2, clampedX2 - clampedX1), h - bottomPad);
+          ctx.fillRect(clampedX1, 0, Math.max(2, clampedX2 - clampedX1), bottomY);
           ctx.strokeStyle = "rgba(52, 211, 113, 0.75)";
           ctx.beginPath();
           ctx.moveTo(clampedX1, 0);
-          ctx.lineTo(clampedX1, h - bottomPad);
+          ctx.lineTo(clampedX1, bottomY);
           ctx.moveTo(clampedX2, 0);
-          ctx.lineTo(clampedX2, h - bottomPad);
+          ctx.lineTo(clampedX2, bottomY);
           ctx.stroke();
 
           ctx.fillStyle = "#bbf7d0";
@@ -262,29 +240,9 @@ export function TrafficCanvas({
           ctx.fillText(label, textX, 18);
         }
       }
-
-      // Smoothly gliding epoch-aligned X-axis time ticks & labels
-      const tickStep = pickTickStep(visibleSpan, w);
-      const firstTick = Math.ceil(leftTs / tickStep) * tickStep;
-      ctx.fillStyle = "#8a8a95";
-      ctx.strokeStyle = "rgba(255,255,255,0.08)";
-      ctx.font = "10.5px Segoe UI, sans-serif";
-
-      for (let t = firstTick; t <= rightTs; t += tickStep) {
-        const x = xForTs(t);
-        if (x < 34 || x > w - 34) continue;
-        ctx.beginPath();
-        ctx.moveTo(x, h - bottomPad);
-        ctx.lineTo(x, h - bottomPad + 4);
-        ctx.stroke();
-
-        const label = formatClock(t);
-        const tw = ctx.measureText(label).width;
-        ctx.fillText(label, x - tw / 2, h - 6);
-      }
     };
 
-    const isLive = !paused && !isZoomed;
+    const isLive = !paused && !isZoomed && !prefersReducedMotion();
     if (!isLive) {
       drawFrame(false);
       return;

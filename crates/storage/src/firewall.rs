@@ -124,6 +124,49 @@ impl Storage {
         Ok(paths)
     }
 
+    /// Returns executable paths of all explicitly allowed apps in `profile_id`
+    /// (used by Ask-to-Connect WFP mode to permit known apps while blocking unknowns).
+    pub fn list_allowed_exe_paths(&self, profile_id: i64) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT a.exe_path
+             FROM firewall_rules r
+             JOIN apps a ON a.id = r.app_id
+             WHERE r.profile_id = ?1 AND r.action = 'allow'
+             ORDER BY a.exe_path ASC",
+        )?;
+        let paths = stmt
+            .query_map(params![profile_id], |row| row.get(0))?
+            .collect::<std::result::Result<Vec<String>, _>>()?;
+        Ok(paths)
+    }
+
+    /// Returns `true` if `app_id` already has an explicit allow or block rule in `profile_id`.
+    pub fn app_has_firewall_rule(&self, profile_id: i64, app_id: i64) -> Result<bool> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM firewall_rules WHERE profile_id = ?1 AND app_id = ?2",
+            params![profile_id, app_id],
+            |row| row.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
+    /// Grandfathers every previously seen application without a rule in `profile_id` as `allow`
+    /// so enabling Ask-to-Connect does not spam prompts for everyday apps already on the PC.
+    pub fn grandfather_existing_apps_as_allowed(&self, profile_id: i64) -> Result<usize> {
+        let now = Utc::now().timestamp();
+        let inserted = self.conn.execute(
+            "INSERT OR IGNORE INTO firewall_rules (profile_id, app_id, action, direction, created_at)
+             SELECT ?1, a.id, 'allow', 'both', ?2
+             FROM apps a
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM firewall_rules r
+                 WHERE r.profile_id = ?1 AND r.app_id = a.id
+             )",
+            params![profile_id, now],
+        )?;
+        Ok(inserted)
+    }
+
     /// Returns all tracked apps joined with firewall rules, recent 5-minute activity,
     /// total usage, Authenticode trust status, native icons, and top recent hosts.
     pub fn list_firewall_apps(&self, profile_id: i64, now_ts: i64) -> Result<Vec<FirewallAppRow>> {

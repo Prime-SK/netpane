@@ -5,6 +5,7 @@ export type ExportFormat = "csv" | "json";
 export type TimeResolution = "second" | "minute" | "hour";
 export type FirewallMode = "click_to_block" | "ask_to_connect" | "lockdown";
 export type FirewallAction = "allow" | "block";
+export type AskDecision = "allow" | "block" | "allow_once";
 export type SignatureStatus = "verified" | "unsigned" | "invalid" | "unknown";
 export type QuotaPeriod = "daily" | "weekly" | "monthly";
 export type NetworkAdapterKind = "wifi" | "ethernet" | "cellular" | "other";
@@ -148,6 +149,19 @@ export interface FirewallSnapshot {
   apps: FirewallAppRow[];
 }
 
+export interface PendingConnectionPrompt {
+  prompt_id: string;
+  app_id: number;
+  exe_path: string;
+  display_name: string;
+  publisher: string | null;
+  signature_status: SignatureStatus;
+  icon_data_url: string | null;
+  remote_host: string;
+  remote_port: number;
+  created_at: string;
+}
+
 export interface AlertRecord {
   id: number;
   created_at: string;
@@ -275,6 +289,19 @@ export async function setAppFirewallRuleApi(
 ): Promise<void> {
   if (!isTauriRuntime()) return;
   await tauriInvoke<void>("set_app_firewall_rule", { profileId, appId, action });
+}
+
+export async function fetchPendingPrompts(): Promise<PendingConnectionPrompt[] | null> {
+  if (!isTauriRuntime()) return null;
+  return tauriInvoke<PendingConnectionPrompt[]>("list_pending_prompts");
+}
+
+export async function resolvePendingPromptApi(
+  promptId: string,
+  decision: AskDecision,
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await tauriInvoke<void>("resolve_pending_prompt", { promptId, decision });
 }
 
 export async function fetchAlerts(limit = 200): Promise<AlertRecord[] | null> {

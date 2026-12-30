@@ -8,9 +8,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use netpane_core_model::{
-    AlertEvent, CaptureMode, DaemonStatus, ExportFormat, FirewallAction, FirewallMode,
+    AlertEvent, AskDecision, CaptureMode, DaemonStatus, ExportFormat, FirewallAction, FirewallMode,
     FirewallSnapshot, GraphSnapshot, IpcRequest, IpcResponse, LanDevice, NetworkRecord,
-    NetworkScope, ProtocolKind, QuotaStatus, TimeRange, TrafficDirection, UsageQuota, UsageSummary,
+    NetworkScope, PendingConnection, ProtocolKind, QuotaStatus, TimeRange, TrafficDirection,
+    UsageQuota, UsageSummary,
 };
 use netpane_daemon::{default_db_path, ipc::try_pipe_request, NetpaneEngine};
 use tauri::{
@@ -20,6 +21,7 @@ use tauri::{
 };
 use tokio::sync::RwLock;
 use tracing_subscriber::EnvFilter;
+use uuid::Uuid;
 
 #[derive(Default)]
 struct DesktopState {
@@ -278,6 +280,36 @@ async fn set_app_firewall_rule(
         IpcResponse::Ack => Ok(()),
         IpcResponse::Error { message } => Err(message),
         _ => Err("Unexpected response for SetAppFirewallRule".to_string()),
+    }
+}
+
+#[tauri::command]
+async fn list_pending_prompts(
+    state: State<'_, DesktopState>,
+) -> Result<Vec<PendingConnection>, String> {
+    match state.dispatch(IpcRequest::ListPendingPrompts).await? {
+        IpcResponse::PendingPrompts(list) => Ok(list),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected response for ListPendingPrompts".to_string()),
+    }
+}
+
+#[tauri::command]
+async fn resolve_pending_prompt(
+    state: State<'_, DesktopState>,
+    prompt_id: Uuid,
+    decision: AskDecision,
+) -> Result<(), String> {
+    match state
+        .dispatch(IpcRequest::ResolvePendingPrompt {
+            prompt_id,
+            decision,
+        })
+        .await?
+    {
+        IpcResponse::Ack => Ok(()),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected response for ResolvePendingPrompt".to_string()),
     }
 }
 
@@ -587,6 +619,8 @@ pub fn run() {
             switch_firewall_profile,
             create_firewall_profile,
             set_app_firewall_rule,
+            list_pending_prompts,
+            resolve_pending_prompt,
             list_alerts,
             mark_alerts_read,
             clear_alerts,

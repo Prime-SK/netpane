@@ -23,6 +23,7 @@ import {
 import {
   AlertRecord,
   AppUsageRow,
+  AskDecision,
   clearAlertsApi,
   clearHistoryApi,
   createFirewallProfileApi,
@@ -35,6 +36,7 @@ import {
   fetchGraphSnapshot,
   fetchLanDevices,
   fetchNetworks,
+  fetchPendingPrompts,
   fetchQuotaStatus,
   fetchUsageSummary,
   FirewallAction,
@@ -47,8 +49,10 @@ import {
   markAlertsReadApi,
   NetworkRecord,
   NetworkScope,
+  PendingConnectionPrompt,
   quitAppApi,
   QuotaStatus,
+  resolvePendingPromptApi,
   saveQuotaApi,
   scanLanNowApi,
   setAlertsSnoozedApi,
@@ -80,6 +84,7 @@ import { UsageView } from "./components/UsageView";
 import { FirewallView } from "./components/FirewallView";
 import { AlertsView } from "./components/AlertsView";
 import { AlertToastStack } from "./components/AlertToastStack";
+import { AskPromptStack } from "./components/AskPromptStack";
 import { QuotaModal } from "./components/QuotaModal";
 import { NetworkPicker } from "./components/NetworkPicker";
 import {
@@ -294,6 +299,7 @@ export function App() {
   const [quotaStatus, setQuotaStatus] = useState<QuotaStatus | null>(null);
   const [alerts, setAlerts] = useState<AlertRecord[]>(inTauri ? [] : FALLBACK_ALERTS);
   const [toasts, setToasts] = useState<AlertRecord[]>([]);
+  const [pendingPrompts, setPendingPrompts] = useState<PendingConnectionPrompt[]>([]);
   const seenAlertIdsRef = useRef<Set<number>>(new Set());
   const alertsInitializedRef = useRef(false);
 
@@ -317,29 +323,31 @@ export function App() {
     const { startTs: usageStart, endTs: usageEnd } = resolveUsageTimeRange(usageSelection);
 
     try {
-      const [status, graph, usage, fw, dbAlerts, qStatus, netList, lanList] = await Promise.all([
-        fetchDaemonStatus(),
-        fetchGraphSnapshot({
-          startTs,
-          endTs,
-          appId: selectedAppId,
-          protocol: selectedProtocol,
-          publisher: selectedPublisher,
-          networkFilter: selectedNetwork,
-        }),
-        fetchUsageSummary({
-          startTs: usageStart,
-          endTs: usageEnd,
-          scope: usageScope,
-          direction: usageDirection,
-          networkFilter: selectedNetwork,
-        }),
-        fetchFirewallState(),
-        fetchAlerts(200),
-        fetchQuotaStatus(),
-        fetchNetworks(),
-        fetchLanDevices(),
-      ]);
+      const [status, graph, usage, fw, dbAlerts, qStatus, netList, lanList, prompts] =
+        await Promise.all([
+          fetchDaemonStatus(),
+          fetchGraphSnapshot({
+            startTs,
+            endTs,
+            appId: selectedAppId,
+            protocol: selectedProtocol,
+            publisher: selectedPublisher,
+            networkFilter: selectedNetwork,
+          }),
+          fetchUsageSummary({
+            startTs: usageStart,
+            endTs: usageEnd,
+            scope: usageScope,
+            direction: usageDirection,
+            networkFilter: selectedNetwork,
+          }),
+          fetchFirewallState(),
+          fetchAlerts(200),
+          fetchQuotaStatus(),
+          fetchNetworks(),
+          fetchLanDevices(),
+          fetchPendingPrompts(),
+        ]);
 
       if (status) {
         setDaemonStatus(status);
@@ -352,6 +360,7 @@ export function App() {
       if (qStatus) setQuotaStatus(qStatus);
       if (netList) setNetworks(netList);
       if (lanList) setLanDevices(lanList);
+      if (prompts) setPendingPrompts(prompts);
 
       if (dbAlerts) {
         setAlerts(dbAlerts);
@@ -636,6 +645,12 @@ export function App() {
     void refreshBackend();
   };
 
+  const handleResolvePrompt = async (promptId: string, decision: AskDecision) => {
+    setPendingPrompts((prev) => prev.filter((p) => p.prompt_id !== promptId));
+    await resolvePendingPromptApi(promptId, decision);
+    void refreshBackend();
+  };
+
   const unreadAlerts = alerts.filter((a) => !a.is_read).length;
   const isZoomed = scrubRange[0] > 0.005 || scrubRange[1] < 0.995;
 
@@ -650,6 +665,7 @@ export function App() {
 
   const statusPillLabel = (() => {
     if (firewallSnap.enabled && firewallSnap.mode === "lockdown") return "Lockdown";
+    if (firewallSnap.enabled && firewallSnap.mode === "ask_to_connect") return "Ask to Connect";
     if (incognito) return "Incognito";
     if (!inTauri) return "Browser Preview";
     if (daemonStatus?.capture_mode === "elevated_etw") return "Live ETW";
@@ -659,6 +675,7 @@ export function App() {
 
   const statusPillColor = (() => {
     if (firewallSnap.enabled && firewallSnap.mode === "lockdown") return "#f87171";
+    if (firewallSnap.enabled && firewallSnap.mode === "ask_to_connect") return "#fbbf24";
     if (incognito) return "#facc15";
     if (daemonStatus?.capture_mode === "elevated_etw") return "#4ade80";
     if (daemonStatus?.capture_mode === "standard_fallback") return "#60a5fa";
@@ -1171,6 +1188,11 @@ export function App() {
           />
         )}
       </main>
+
+      <AskPromptStack
+        prompts={pendingPrompts}
+        onResolve={(id, decision) => void handleResolvePrompt(id, decision)}
+      />
 
       <AlertToastStack
         toasts={toasts}

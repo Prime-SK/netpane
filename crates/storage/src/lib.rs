@@ -975,10 +975,28 @@ mod tests {
         let blocked = store.list_blocked_exe_paths(gaming_id)?;
         assert_eq!(blocked, vec![r"C:\Apps\demo.exe".to_string()]);
 
+        let other = store.upsert_app(
+            r"C:\Apps\browser.exe",
+            "Browser",
+            None,
+            None,
+            SignatureStatus::Verified,
+            None,
+        )?;
+        assert!(!store.app_has_firewall_rule(gaming_id, other.app_id)?);
+        let grandfathered = store.grandfather_existing_apps_as_allowed(gaming_id)?;
+        assert_eq!(grandfathered, 1);
+        assert!(store.app_has_firewall_rule(gaming_id, other.app_id)?);
+        assert_eq!(
+            store.list_allowed_exe_paths(gaming_id)?,
+            vec![r"C:\Apps\browser.exe".to_string()]
+        );
+
         let fw_apps = store.list_firewall_apps(gaming_id, Utc::now().timestamp())?;
-        assert_eq!(fw_apps.len(), 1);
-        assert!(fw_apps[0].is_blocked);
-        assert_eq!(fw_apps[0].signature_status, SignatureStatus::Verified);
+        assert_eq!(fw_apps.len(), 2);
+        assert!(fw_apps.iter().any(|a| a.exe_path == r"C:\Apps\demo.exe"
+            && a.is_blocked
+            && a.signature_status == SignatureStatus::Verified));
 
         store.save_quota(&UsageQuota {
             id: 0,

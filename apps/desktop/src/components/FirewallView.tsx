@@ -10,6 +10,7 @@ import {
   Shield,
   ShieldAlert,
   ShieldCheck,
+  ShieldQuestion,
 } from "lucide-react";
 import {
   FirewallAction,
@@ -319,7 +320,11 @@ export function FirewallView({
                 >
                   <span>{prof.name}</span>
                   <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                    {prof.mode === "lockdown" ? "Lockdown" : "Click to Block"}
+                    {prof.mode === "lockdown"
+                      ? "Lockdown"
+                      : prof.mode === "ask_to_connect"
+                        ? "Ask to Connect"
+                        : "Click to Block"}
                   </span>
                 </button>
               ))}
@@ -369,8 +374,8 @@ export function FirewallView({
                 <button
                   type="button"
                   role="radio"
-                  aria-checked={snapshot.mode !== "lockdown"}
-                  className={`fw-seg-btn ${snapshot.mode !== "lockdown" ? "active-normal" : ""}`}
+                  aria-checked={snapshot.mode === "click_to_block"}
+                  className={`fw-seg-btn ${snapshot.mode === "click_to_block" ? "active-normal" : ""}`}
                   onClick={() => {
                     if (!snapshot.enabled) onToggleEnabled(true);
                     if (snapshot.mode !== "click_to_block") onModeChange("click_to_block");
@@ -378,6 +383,19 @@ export function FirewallView({
                 >
                   <Shield size={12} />
                   <span>Click to Block</span>
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={snapshot.mode === "ask_to_connect"}
+                  className={`fw-seg-btn ${snapshot.mode === "ask_to_connect" ? "active-ask" : ""}`}
+                  onClick={() => {
+                    if (!snapshot.enabled) onToggleEnabled(true);
+                    if (snapshot.mode !== "ask_to_connect") onModeChange("ask_to_connect");
+                  }}
+                >
+                  <ShieldQuestion size={12} />
+                  <span>Ask to Connect</span>
                 </button>
                 <button
                   type="button"
@@ -402,7 +420,9 @@ export function FirewallView({
                 ? "Firewall is off — all apps can connect freely."
                 : snapshot.mode === "lockdown"
                   ? "Lockdown active — ALL internet traffic is blocked immediately for every app."
-                  : "Normal mode — apps connect freely until you click a flame icon below to block them."}
+                  : snapshot.mode === "ask_to_connect"
+                    ? "Prompt mode — known apps keep working, while brand-new apps pause and ask you to Allow or Block."
+                    : "Normal mode — apps connect freely until you click a flame icon below to block them."}
             </span>
 
             <span className="fw-status-note">

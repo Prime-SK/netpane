@@ -700,6 +700,13 @@ impl Storage {
         Ok(out)
     }
 
+    /// Compacts the SQLite WAL file and reclaims unused disk space.
+    pub fn vacuum(&self) -> Result<()> {
+        self.conn
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;")?;
+        Ok(())
+    }
+
     /// Backfills `country_code` for existing remote hosts where it is currently `NULL`.
     pub fn backfill_host_countries<F>(&mut self, mut lookup: F) -> Result<usize>
     where

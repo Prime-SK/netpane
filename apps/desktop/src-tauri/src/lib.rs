@@ -117,9 +117,16 @@ async fn get_daemon_status(state: State<'_, DesktopState>) -> Result<DaemonStatu
             firewall_mode: FirewallMode::ClickToBlock,
             incognito_enabled: false,
             alerts_snoozed: false,
+            threat_guard_enabled: true,
             connected_via_pipe: false,
+            running_as_service: false,
             current_network_name: None,
             db_path: default_db_path().display().to_string(),
+            db_size_bytes: 0,
+            cpu_percent: 0,
+            ram_percent: 0,
+            ram_used_mb: 0,
+            ram_total_mb: 0,
         }),
     }
 }
@@ -488,6 +495,15 @@ async fn clear_history(state: State<'_, DesktopState>) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn vacuum_database(state: State<'_, DesktopState>) -> Result<(), String> {
+    match state.dispatch(IpcRequest::VacuumDatabase).await? {
+        IpcResponse::Ack => Ok(()),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected response for VacuumDatabase".to_string()),
+    }
+}
+
+#[tauri::command]
 async fn toggle_mini_graph(app: AppHandle) -> Result<bool, String> {
     open_or_toggle_mini_graph(&app)
 }
@@ -666,6 +682,7 @@ pub fn run() {
             scan_lan_now,
             update_lan_device,
             clear_history,
+            vacuum_database,
             toggle_mini_graph,
             hide_main_window,
             set_minimize_to_tray,

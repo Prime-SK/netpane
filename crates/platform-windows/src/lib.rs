@@ -7,6 +7,7 @@
 
 pub mod dns;
 pub mod etw;
+pub mod hardware;
 pub mod icon;
 pub mod iphelper;
 pub mod lan;
@@ -14,6 +15,7 @@ pub mod network;
 pub mod pipe;
 pub mod process;
 pub mod security;
+pub mod service;
 pub mod virustotal;
 pub mod wfp;
 
@@ -29,10 +31,12 @@ use netpane_platform_traits::{
 use tokio::sync::mpsc;
 
 pub use dns::DnsCache;
+pub use hardware::{HardwareSnapshot, WindowsHardwareMonitor};
 pub use lan::{scan_local_network, LanScanResult};
 pub use network::{detect_active_network, DetectedNetwork};
 pub use process::{is_process_elevated, WindowsProcessInspector};
 pub use security::snapshot_system_integrity;
+pub use service::{run_windows_service, SERVICE_DISPLAY_NAME, SERVICE_NAME};
 pub use virustotal::lookup_virustotal_hash;
 pub use wfp::{is_protected_from_blocking, NativeWfpController};
 

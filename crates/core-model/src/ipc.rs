@@ -44,9 +44,16 @@ pub struct DaemonStatus {
     pub firewall_mode: FirewallMode,
     pub incognito_enabled: bool,
     pub alerts_snoozed: bool,
+    pub threat_guard_enabled: bool,
     pub connected_via_pipe: bool,
+    pub running_as_service: bool,
     pub current_network_name: Option<String>,
     pub db_path: String,
+    pub db_size_bytes: u64,
+    pub cpu_percent: u8,
+    pub ram_percent: u8,
+    pub ram_used_mb: u64,
+    pub ram_total_mb: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,6 +118,7 @@ pub enum IpcRequest {
         group_name: Option<String>,
     },
     ClearHistory,
+    VacuumDatabase,
     ListFirewallState,
     SetFirewallEnabled {
         enabled: bool,

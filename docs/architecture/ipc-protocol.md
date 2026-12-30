@@ -17,9 +17,12 @@
 | `SetNetworkGroup { network_id, group_name }` | Assigns or clears a logical group name (e.g., combining Home Wi-Fi + Home Ethernet into `"Home Network"`) |
 | `ListFirewallState` | Returns tracked apps with signature status, live activity flag, profiles, and allow/block state |
 | `SetAppFirewallRule { app_id, action, profile_id }` | Applies an allow/block rule via WFP and persists it in SQLite |
-| `SetFirewallMode { mode }` | Switches between `ClickToBlock`, `AskToConnect`, and `Lockdown` |
+| `SetFirewallMode { mode }` | Switches between `ClickToBlock`, `AskToConnect` (grandfathering existing apps), and `Lockdown` |
+| `ListPendingPrompts` / `ResolvePendingPrompt` | Lists and resolves interactive `AskToConnect` Allow / Allow Once / Block prompts |
 | `ListAlerts { limit, unread_only }` | Returns chronological security and bandwidth alerts |
-| `ListLanDevices` | Returns discovered local network devices (Things tab) |
+| `ListLanDevices` / `ScanLanNow` / `UpdateLanDevice` | Lists discovered local network devices, runs an active ARP sweep, and saves custom labels/icons |
+| `SetThreatGuardEnabled` / `CheckVirusTotal` | Toggles local offline threat-list alerts and runs manual BYOK SHA-256 VirusTotal hash lookups |
+| `VacuumDatabase` | Runs SQLite WAL checkpoint and `VACUUM` to reclaim disk space |
 | `SetIncognito { enabled }` | Pauses or resumes writing new traffic history to SQLite |
 
 ## Server-Push Events (`DaemonEvent`)

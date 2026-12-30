@@ -7,7 +7,7 @@
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg" alt="License: GPL-3.0-or-later" /></a>
     <img src="https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6.svg" alt="Platform: Windows 10/11" />
     <img src="https://img.shields.io/badge/built%20with-Rust%20%2B%20Tauri%20v2-orange.svg" alt="Built with Rust and Tauri v2" />
-    <img src="https://img.shields.io/badge/status-Active%20Development%20(Phase%202)-22c55e.svg" alt="Status: Active Development (Phase 2)" />
+    <img src="https://img.shields.io/badge/status-Desktop%20v1.0%20Ready-22c55e.svg" alt="Status: Desktop v1.0 Ready" />
   </p>
 </div>
 
@@ -19,20 +19,16 @@ Most network monitors force an awkward trade-off: either raw command-line tables
 
 **Netpane** gives you a calm, visual, real-time window into everything happening on your network — backed by a lightweight Rust background service, with **unlimited local history**, **zero telemetry**, and **no paywalls**.
 
-## Desktop Features (Windows First)
+## Desktop Features (Windows v1.0 — 100% Free & Open Source)
 
-### Working Today (Phases 1 & 2)
-- **Live 60 FPS Traffic Graph & Time Machine:** Smooth gliding incoming/outgoing area chart with synchronized vertical time gridlines, click-and-drag slice inspection, breakdowns by **Apps**, **Traffic**, **Publishers**, and **Hosts**, plus unlimited local history via automatic SQLite rollups (`1s` / `1m` / `1h`).
-- **Usage Analytics, Calendar & Per-Network Filtering:** Full `Day` / `Week` / `Month` / `Custom` calendar picker, automatic Windows Wi-Fi / Ethernet / Cellular network detection, custom **Network Grouping** (combine Home Wi-Fi and Home Ethernet into one view while ignoring Mobile Hotspot or Campus Wi-Fi), donut totals, **LAN vs. WAN** comparison, ISP data caps, and unlimited CSV/JSON exports.
-- **Native Windows WFP Personal Firewall:** User-mode **Windows Filtering Platform (WFP)** engine with one-click Block/Allow flame toggles, custom **Firewall Profiles** (Home / Public / Work / Custom), and instant **Lockdown Mode** kill-switch.
-- **Local Security Alerts:** 100% local detectors for first-time app connections, binary SHA-256 changes, Authenticode signature checks (`WinVerifyTrust`), `hosts`/DNS/proxy changes, and bandwidth data cap alerts, paired with grouped Alerts view and quiet toasts.
-- **Daily Comfort:** Always-on-top **Floating Mini Viewer**, System Tray quick toggles (`Mini Viewer`, `Lockdown`, `Incognito`, `Close to Tray`), and Light & Dark themes.
+- **Live 60 FPS Traffic Graph & Time Machine:** Smooth gliding incoming/outgoing area chart with synchronized vertical time gridlines, click-and-drag slice inspection, optional **CPU / RAM hardware activity strip**, breakdowns by **Apps**, **Traffic**, **Publishers**, and **Hosts**, plus unlimited local history via automatic SQLite rollups (`1s` / `1m` / `1h`).
+- **Usage Analytics, Calendar & Per-Network Filtering:** Full `Day` / `Week` / `Month` / `Custom` calendar picker, automatic Windows Wi-Fi / Ethernet / Cellular network detection, custom **Network Grouping** (combine Home Wi-Fi and Home Ethernet into one view while ignoring Mobile Hotspot or Campus Wi-Fi), crisp **offline GeoIP country flags**, donut totals, **LAN vs. WAN** comparison, ISP data caps, and unlimited CSV/JSON exports.
+- **Things (Live LAN Scanner):** Discovers devices on your Wi-Fi/Ethernet subnet using native Windows ARP + bounded parallel `SendARP` sweeps, offline IEEE OUI vendor lookup (plus randomized MAC detection), inline device renaming/icons, and **New Device**, **ARP Spoofing**, and **Evil Twin Wi-Fi** alerts.
+- **Native Windows WFP Personal Firewall:** User-mode **Windows Filtering Platform (WFP)** engine with **Click to Block**, **Ask to Connect** (live Allow / Once / Block prompt cards with automatic grandfathering for existing apps), custom **Firewall Profiles**, **Lockdown Mode** kill-switch, and opt-in manual **VirusTotal SHA-256** hash checks.
+- **Local Security Alerts:** 100% local detectors for first-time app connections, binary SHA-256 changes, Authenticode signature checks (`WinVerifyTrust`), `hosts`/DNS/proxy changes, offline threat-list hits, and bandwidth data cap warnings.
+- **Daily Comfort & Native Service:** Always-on-top **Floating Mini Viewer**, System Tray quick toggles, unified **Settings** modal (with DB size & `Compact DB`), Light & Dark themes, and native **Windows Background Service** mode (`netpane-daemon.exe --install-service`).
 
-### Coming Next (Phase 3)
-- **Things (LAN Scanner):** Discover devices on your local network with offline IEEE OUI vendor lookup, custom labels, and new-device alerts.
-- **Ask-to-Connect Mode & Network Guards:** Live Allow/Block prompts for new apps, ARP spoofing & Evil Twin Wi-Fi detection, offline GeoIP country flags, and signed Windows installers (`.msi` / `.exe`).
-
-> **Roadmap Note:** We are building the **Windows Desktop app to 100% completion first**. A companion Android app sharing the core Rust crates via UniFFI is planned right after desktop v1.0.
+> **Roadmap Note:** The Windows Desktop app is feature-complete for v1.0. Next on the roadmap: **Phase 4 — Android Companion App** sharing Netpane's core Rust crates via UniFFI (plus v1.1 encrypted mTLS Remote Monitoring).
 
 ## Architecture Overview
 
@@ -93,6 +89,11 @@ cargo run -p netpane-daemon
 # 4. Launch the Desktop UI in a standard PowerShell window:
 cd apps\desktop
 npm run tauri dev
+
+# 5. Build the standalone Windows Installer (.exe NSIS + .msi) & Windows Service:
+.\scripts\build-windows-installer.ps1
+# Or install the background service directly (Administrator PowerShell):
+target\release\netpane-daemon.exe --install-service
 ```
 
 ## Privacy & Clean-Room Notice

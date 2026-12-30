@@ -7,16 +7,19 @@ use std::path::Path;
 use std::sync::RwLock;
 
 use async_trait::async_trait;
+use netpane_core_model::SignatureStatus;
 use netpane_platform_traits::{PlatformError, ProcessInspector, ProcessMetadata, Result};
 use sha2::{Digest, Sha256};
 
 use crate::icon::extract_exe_icon_png;
+use crate::security::verify_authenticode;
 
 #[derive(Debug, Default)]
 pub struct WindowsProcessInspector {
     pid_cache: RwLock<HashMap<u32, ProcessMetadata>>,
     hash_cache: RwLock<HashMap<String, String>>,
     icon_cache: RwLock<HashMap<String, Option<Vec<u8>>>>,
+    sig_cache: RwLock<HashMap<String, SignatureStatus>>,
 }
 
 impl WindowsProcessInspector {
@@ -53,6 +56,7 @@ impl WindowsProcessInspector {
                 display_name: "System Idle Process".to_string(),
                 publisher: Some("Microsoft Windows".to_string()),
                 sha256: None,
+                signature_status: SignatureStatus::Verified,
                 icon_png: None,
             };
         }
@@ -63,6 +67,7 @@ impl WindowsProcessInspector {
                 display_name: "NT Kernel & System".to_string(),
                 publisher: Some("Microsoft Windows".to_string()),
                 sha256: None,
+                signature_status: SignatureStatus::Verified,
                 icon_png: None,
             };
         }
@@ -83,6 +88,7 @@ impl WindowsProcessInspector {
             .unwrap_or_else(|| friendly_fallback_name(&fallback_name));
         let publisher = company.filter(|s| !s.trim().is_empty());
         let sha256 = self.hash_file_cached(&exe_path);
+        let signature_status = self.signature_cached(&exe_path);
         let icon_png = self.icon_cached(&exe_path);
 
         ProcessMetadata {
@@ -91,8 +97,28 @@ impl WindowsProcessInspector {
             display_name,
             publisher,
             sha256,
+            signature_status,
             icon_png,
         }
+    }
+
+    fn signature_cached(&self, exe_path: &str) -> SignatureStatus {
+        if !Path::new(exe_path).is_file() {
+            return SignatureStatus::Unknown;
+        }
+        if let Ok(cache) = self.sig_cache.read() {
+            if let Some(status) = cache.get(exe_path) {
+                return *status;
+            }
+        }
+        let status = verify_authenticode(exe_path);
+        if let Ok(mut cache) = self.sig_cache.write() {
+            if cache.len() > 2_048 {
+                cache.clear();
+            }
+            cache.insert(exe_path.to_string(), status);
+        }
+        status
     }
 
     fn hash_file_cached(&self, exe_path: &str) -> Option<String> {

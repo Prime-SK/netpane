@@ -9,13 +9,18 @@ use anyhow::Result;
 use chrono::Utc;
 use directories::ProjectDirs;
 use netpane_core_model::{
-    AppUsageRow, CaptureMode, DaemonEvent, DaemonStatus, ExportFormat, FirewallMode, IpcRequest,
-    IpcResponse, ProtocolKind, TrafficSample, TrafficTick,
+    AppUsageRow, CaptureMode, DaemonEvent, DaemonStatus, ExportFormat, FirewallMode,
+    FirewallSnapshot, IpcRequest, IpcResponse, ProtocolKind, TrafficSample, TrafficTick,
 };
-use netpane_detector::FirstAccessDetector;
+use netpane_detector::{
+    BandwidthQuotaDetector, BinaryChangeDetector, FirstAccessDetector, SystemIntegrityDetector,
+};
 use netpane_geoip::OfflineGeoResolver;
 use netpane_platform_traits::{RawTrafficEvent, TrafficCollector};
-use netpane_platform_windows::{DnsCache, WindowsEtwCollector, WindowsProcessInspector};
+use netpane_platform_windows::{
+    snapshot_system_integrity, DnsCache, NativeWfpController, WindowsEtwCollector,
+    WindowsProcessInspector,
+};
 use netpane_storage::Storage;
 use tokio::sync::{broadcast, mpsc};
 
@@ -33,12 +38,19 @@ pub struct NetpaneEngine {
     db_path: PathBuf,
     storage: Arc<Mutex<Storage>>,
     collector: Arc<WindowsEtwCollector>,
+    wfp: Arc<NativeWfpController>,
     inspector: Arc<WindowsProcessInspector>,
     dns: Arc<DnsCache>,
     geo: Arc<OfflineGeoResolver>,
-    detector: Arc<Mutex<FirstAccessDetector>>,
+    first_access: Arc<Mutex<FirstAccessDetector>>,
+    binary_change: Arc<Mutex<BinaryChangeDetector>>,
+    integrity: Arc<Mutex<SystemIntegrityDetector>>,
+    quota_det: Arc<Mutex<BandwidthQuotaDetector>>,
     incognito: Arc<AtomicBool>,
-    firewall_mode: Arc<Mutex<FirewallMode>>,
+    alerts_snoozed: Arc<AtomicBool>,
+    firewall_enabled: Arc<AtomicBool>,
+    wfp_enforced: Arc<AtomicBool>,
+    running: Arc<AtomicBool>,
     started_at: Instant,
     events_tx: broadcast::Sender<DaemonEvent>,
 }
@@ -52,38 +64,57 @@ struct FlowKey {
 }
 
 impl NetpaneEngine {
-    /// Opens persistent SQLite storage, starts the Windows collector (auto-selecting
-    /// Elevated ETW or Standard IP Helper fallback), and spawns the 1-second aggregator loop.
+    /// Opens persistent SQLite storage, reconciles WFP firewall rules, starts the Windows
+    /// collector (auto-selecting Elevated ETW or Standard IP Helper fallback), and spawns
+    /// the 1-second aggregator + 15-second system integrity watcher loops.
     pub async fn start(db_path: PathBuf) -> Result<Arc<Self>> {
         let storage = Storage::open(&db_path)?;
         let dns = Arc::new(DnsCache::new());
         let collector = Arc::new(WindowsEtwCollector::new(dns.clone()));
+        let wfp = Arc::new(NativeWfpController::new());
         let inspector = Arc::new(WindowsProcessInspector::new());
         let geo = Arc::new(OfflineGeoResolver);
-        let detector = Arc::new(Mutex::new(FirstAccessDetector::default()));
-        let incognito = Arc::new(AtomicBool::new(false));
-        let firewall_mode = Arc::new(Mutex::new(FirewallMode::ClickToBlock));
+        let first_access = Arc::new(Mutex::new(FirstAccessDetector::default()));
+        let binary_change = Arc::new(Mutex::new(BinaryChangeDetector::default()));
+        let integrity = Arc::new(Mutex::new(SystemIntegrityDetector::default()));
+        let quota_det = Arc::new(Mutex::new(BandwidthQuotaDetector::default()));
         let (events_tx, _) = broadcast::channel(128);
 
         let engine = Arc::new(Self {
             db_path,
             storage: Arc::new(Mutex::new(storage)),
             collector,
+            wfp,
             inspector,
             dns,
             geo,
-            detector,
-            incognito,
-            firewall_mode,
+            first_access,
+            binary_change,
+            integrity,
+            quota_det,
+            incognito: Arc::new(AtomicBool::new(false)),
+            alerts_snoozed: Arc::new(AtomicBool::new(false)),
+            firewall_enabled: Arc::new(AtomicBool::new(true)),
+            wfp_enforced: Arc::new(AtomicBool::new(false)),
+            running: Arc::new(AtomicBool::new(true)),
             started_at: Instant::now(),
             events_tx,
         });
 
+        // Apply any persisted firewall rules via Windows Filtering Platform right at boot
+        engine.reconcile_wfp();
+
         let (raw_tx, raw_rx) = mpsc::channel::<RawTrafficEvent>(8_192);
         let mode = engine.collector.start_auto(raw_tx).await?;
-        tracing::info!(?mode, db = %engine.db_path.display(), "NetpaneEngine started");
+        tracing::info!(
+            ?mode,
+            wfp_enforced = engine.wfp_enforced.load(Ordering::Relaxed),
+            db = %engine.db_path.display(),
+            "NetpaneEngine started"
+        );
 
         engine.spawn_aggregator(raw_rx);
+        engine.spawn_security_watcher();
         Ok(engine)
     }
 
@@ -93,24 +124,59 @@ impl NetpaneEngine {
     }
 
     pub async fn stop(&self) {
+        self.running.store(false, Ordering::SeqCst);
         let _ = self.collector.stop().await;
+        let _ = self.wfp.sync_state(false, FirewallMode::ClickToBlock, &[]);
+    }
+
+    fn active_firewall_mode(&self) -> FirewallMode {
+        self.storage
+            .lock()
+            .ok()
+            .and_then(|s| s.active_firewall_profile().ok())
+            .map(|p| p.mode)
+            .unwrap_or(FirewallMode::ClickToBlock)
+    }
+
+    /// Reconciles active SQLite firewall profile & block rules against Windows WFP.
+    fn reconcile_wfp(&self) {
+        let enabled = self.firewall_enabled.load(Ordering::Relaxed);
+        let (mode, blocked_paths) = match self.storage.lock() {
+            Ok(store) => match store.active_firewall_profile() {
+                Ok(profile) => {
+                    let paths = store
+                        .list_blocked_exe_paths(profile.id)
+                        .unwrap_or_default();
+                    (profile.mode, paths)
+                }
+                Err(_) => (FirewallMode::ClickToBlock, Vec::new()),
+            },
+            Err(_) => (FirewallMode::ClickToBlock, Vec::new()),
+        };
+
+        match self.wfp.sync_state(enabled, mode, &blocked_paths) {
+            Ok(enforced) => {
+                self.wfp_enforced.store(enforced, Ordering::SeqCst);
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "Failed to reconcile WFP firewall rules");
+            }
+        }
     }
 
     #[must_use]
     pub fn status(&self, connected_via_pipe: bool) -> DaemonStatus {
         let mode = self.collector.capture_mode();
-        let fw = self
-            .firewall_mode
-            .lock()
-            .map(|m| *m)
-            .unwrap_or(FirewallMode::ClickToBlock);
         DaemonStatus {
             version: env!("CARGO_PKG_VERSION").to_string(),
             uptime_secs: self.started_at.elapsed().as_secs(),
             collector_active: mode != CaptureMode::Idle,
             capture_mode: mode,
-            firewall_mode: fw,
+            firewall_enabled: self.firewall_enabled.load(Ordering::Relaxed),
+            wfp_enforced: self.wfp_enforced.load(Ordering::Relaxed),
+            firewall_mode: self.active_firewall_mode(),
             incognito_enabled: self.incognito.load(Ordering::Relaxed),
+            alerts_snoozed: self.alerts_snoozed.load(Ordering::Relaxed),
             connected_via_pipe,
             db_path: self.db_path.display().to_string(),
         }
@@ -127,13 +193,10 @@ impl NetpaneEngine {
                 protocol,
                 publisher,
             } => {
-                let guard = match self.storage.lock() {
-                    Ok(g) => g,
-                    Err(e) => {
-                        return IpcResponse::Error {
-                            message: format!("Storage lock poisoned: {e}"),
-                        }
-                    }
+                let Ok(guard) = self.storage.lock() else {
+                    return IpcResponse::Error {
+                        message: "Storage lock poisoned".to_string(),
+                    };
                 };
                 match guard.query_graph_snapshot(&range, app_id, protocol, publisher.as_deref()) {
                     Ok(snapshot) => IpcResponse::Graph(snapshot),
@@ -147,13 +210,10 @@ impl NetpaneEngine {
                 scope,
                 direction,
             } => {
-                let guard = match self.storage.lock() {
-                    Ok(g) => g,
-                    Err(e) => {
-                        return IpcResponse::Error {
-                            message: format!("Storage lock poisoned: {e}"),
-                        }
-                    }
+                let Ok(guard) = self.storage.lock() else {
+                    return IpcResponse::Error {
+                        message: "Storage lock poisoned".to_string(),
+                    };
                 };
                 match guard.query_usage(&range, scope, direction) {
                     Ok(usage) => IpcResponse::Usage(usage),
@@ -163,13 +223,10 @@ impl NetpaneEngine {
                 }
             }
             IpcRequest::ExportUsage { range, format } => {
-                let guard = match self.storage.lock() {
-                    Ok(g) => g,
-                    Err(e) => {
-                        return IpcResponse::Error {
-                            message: format!("Storage lock poisoned: {e}"),
-                        }
-                    }
+                let Ok(guard) = self.storage.lock() else {
+                    return IpcResponse::Error {
+                        message: "Storage lock poisoned".to_string(),
+                    };
                 };
                 let exported = match format {
                     ExportFormat::Csv => guard.export_usage_csv(&range),
@@ -183,13 +240,10 @@ impl NetpaneEngine {
                 }
             }
             IpcRequest::ClearHistory => {
-                let mut guard = match self.storage.lock() {
-                    Ok(g) => g,
-                    Err(e) => {
-                        return IpcResponse::Error {
-                            message: format!("Storage lock poisoned: {e}"),
-                        }
-                    }
+                let Ok(mut guard) = self.storage.lock() else {
+                    return IpcResponse::Error {
+                        message: "Storage lock poisoned".to_string(),
+                    };
                 };
                 match guard.clear_history() {
                     Ok(()) => IpcResponse::Ack,
@@ -203,14 +257,122 @@ impl NetpaneEngine {
                 tracing::info!(enabled, "Updated Incognito mode");
                 IpcResponse::Ack
             }
-            IpcRequest::ListAlerts { limit, unread_only } => {
-                let guard = match self.storage.lock() {
-                    Ok(g) => g,
+            IpcRequest::SetAlertsSnoozed { snoozed } => {
+                self.alerts_snoozed.store(snoozed, Ordering::SeqCst);
+                IpcResponse::Ack
+            }
+            IpcRequest::ListFirewallState => {
+                let Ok(guard) = self.storage.lock() else {
+                    return IpcResponse::Error {
+                        message: "Storage lock poisoned".to_string(),
+                    };
+                };
+                let now_ts = Utc::now().timestamp();
+                let profiles = match guard.list_firewall_profiles() {
+                    Ok(p) => p,
                     Err(e) => {
                         return IpcResponse::Error {
-                            message: format!("Storage lock poisoned: {e}"),
+                            message: e.to_string(),
                         }
                     }
+                };
+                let active = match guard.active_firewall_profile() {
+                    Ok(a) => a,
+                    Err(e) => {
+                        return IpcResponse::Error {
+                            message: e.to_string(),
+                        }
+                    }
+                };
+                let apps = match guard.list_firewall_apps(active.id, now_ts) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        return IpcResponse::Error {
+                            message: e.to_string(),
+                        }
+                    }
+                };
+                IpcResponse::FirewallState(FirewallSnapshot {
+                    enabled: self.firewall_enabled.load(Ordering::Relaxed),
+                    wfp_enforced: self.wfp_enforced.load(Ordering::Relaxed),
+                    active_profile_id: active.id,
+                    mode: active.mode,
+                    profiles,
+                    apps,
+                })
+            }
+            IpcRequest::SetFirewallEnabled { enabled } => {
+                self.firewall_enabled.store(enabled, Ordering::SeqCst);
+                self.reconcile_wfp();
+                IpcResponse::Ack
+            }
+            IpcRequest::SetFirewallMode { mode } => {
+                let res = self.storage.lock().map_err(|e| e.to_string()).and_then(|s| {
+                    let active = s.active_firewall_profile().map_err(|e| e.to_string())?;
+                    s.set_profile_mode(active.id, mode).map_err(|e| e.to_string())
+                });
+                match res {
+                    Ok(()) => {
+                        self.reconcile_wfp();
+                        IpcResponse::Ack
+                    }
+                    Err(message) => IpcResponse::Error { message },
+                }
+            }
+            IpcRequest::SwitchFirewallProfile { profile_id } => {
+                let res = self.storage.lock().map_err(|e| e.to_string()).and_then(|mut s| {
+                    s.set_active_profile(profile_id).map_err(|e| e.to_string())
+                });
+                match res {
+                    Ok(()) => {
+                        self.reconcile_wfp();
+                        IpcResponse::Ack
+                    }
+                    Err(message) => IpcResponse::Error { message },
+                }
+            }
+            IpcRequest::CreateFirewallProfile { name, mode } => {
+                let res = self.storage.lock().map_err(|e| e.to_string()).and_then(|mut s| {
+                    let id = s
+                        .create_firewall_profile(&name, mode)
+                        .map_err(|e| e.to_string())?;
+                    s.set_active_profile(id).map_err(|e| e.to_string())
+                });
+                match res {
+                    Ok(()) => {
+                        self.reconcile_wfp();
+                        IpcResponse::Ack
+                    }
+                    Err(message) => IpcResponse::Error { message },
+                }
+            }
+            IpcRequest::SetAppFirewallRule {
+                profile_id,
+                app_id,
+                action,
+            } => {
+                let res = self.storage.lock().map_err(|e| e.to_string()).and_then(|s| {
+                    let target_profile = if profile_id > 0 {
+                        profile_id
+                    } else {
+                        s.active_firewall_profile().map_err(|e| e.to_string())?.id
+                    };
+                    s.set_app_firewall_rule(target_profile, app_id, action)
+                        .map_err(|e| e.to_string())
+                });
+                match res {
+                    Ok(()) => {
+                        self.reconcile_wfp();
+                        IpcResponse::Ack
+                    }
+                    Err(message) => IpcResponse::Error { message },
+                }
+            }
+            IpcRequest::ListAlerts { limit, unread_only } => {
+                let Ok(guard) = self.storage.lock() else {
+                    return IpcResponse::Error {
+                        message: "Storage lock poisoned".to_string(),
+                    };
                 };
                 match guard.list_alerts(limit, unread_only) {
                     Ok(alerts) => IpcResponse::Alerts(alerts),
@@ -220,13 +382,10 @@ impl NetpaneEngine {
                 }
             }
             IpcRequest::MarkAlertsRead { ids } => {
-                let mut guard = match self.storage.lock() {
-                    Ok(g) => g,
-                    Err(e) => {
-                        return IpcResponse::Error {
-                            message: format!("Storage lock poisoned: {e}"),
-                        }
-                    }
+                let Ok(mut guard) = self.storage.lock() else {
+                    return IpcResponse::Error {
+                        message: "Storage lock poisoned".to_string(),
+                    };
                 };
                 match guard.mark_alerts_read(&ids) {
                     Ok(()) => IpcResponse::Ack,
@@ -235,29 +394,94 @@ impl NetpaneEngine {
                     },
                 }
             }
-            IpcRequest::SetFirewallMode { mode } => {
-                if let Ok(mut guard) = self.firewall_mode.lock() {
-                    *guard = mode;
-                }
-                IpcResponse::Ack
-            }
-            IpcRequest::ListFirewallState => {
-                let mode = self
-                    .firewall_mode
-                    .lock()
-                    .map(|m| *m)
-                    .unwrap_or(FirewallMode::ClickToBlock);
-                IpcResponse::FirewallState {
-                    mode,
-                    profiles: Vec::new(),
-                    rules: Vec::new(),
+            IpcRequest::ClearAlerts => {
+                let Ok(guard) = self.storage.lock() else {
+                    return IpcResponse::Error {
+                        message: "Storage lock poisoned".to_string(),
+                    };
+                };
+                match guard.clear_alerts() {
+                    Ok(()) => IpcResponse::Ack,
+                    Err(e) => IpcResponse::Error {
+                        message: e.to_string(),
+                    },
                 }
             }
-            IpcRequest::SetAppFirewallRule { .. } => IpcResponse::Error {
-                message: "WFP firewall enforcement lands in Phase 2".to_string(),
-            },
+            IpcRequest::GetQuotaStatus => {
+                let Ok(guard) = self.storage.lock() else {
+                    return IpcResponse::Error {
+                        message: "Storage lock poisoned".to_string(),
+                    };
+                };
+                match guard.get_quota_status(Utc::now().timestamp()) {
+                    Ok(status) => IpcResponse::Quota(status),
+                    Err(e) => IpcResponse::Error {
+                        message: e.to_string(),
+                    },
+                }
+            }
+            IpcRequest::SaveQuota { quota } => {
+                let res = self.storage.lock().map_err(|e| e.to_string()).and_then(|s| {
+                    s.save_quota(&quota).map_err(|e| e.to_string())?;
+                    Ok(())
+                });
+                if let Ok(mut det) = self.quota_det.lock() {
+                    det.reset();
+                }
+                match res {
+                    Ok(()) => IpcResponse::Ack,
+                    Err(message) => IpcResponse::Error { message },
+                }
+            }
             IpcRequest::ListLanDevices => IpcResponse::LanDevices(Vec::new()),
         }
+    }
+
+    fn spawn_security_watcher(self: &Arc<Self>) {
+        let engine = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(15));
+            while engine.running.load(Ordering::Relaxed) {
+                interval.tick().await;
+                if engine.incognito.load(Ordering::Relaxed) {
+                    continue;
+                }
+
+                let snap = tokio::task::spawn_blocking(snapshot_system_integrity)
+                    .await
+                    .ok();
+                let mut raised = Vec::new();
+                if let Some(s) = snap {
+                    if let Ok(mut det) = engine.integrity.lock() {
+                        raised.extend(det.evaluate(s));
+                    }
+                }
+
+                let quota_status = engine
+                    .storage
+                    .lock()
+                    .ok()
+                    .and_then(|s| s.get_quota_status(Utc::now().timestamp()).ok());
+                if let Some(qs) = quota_status {
+                    if let Ok(mut qdet) = engine.quota_det.lock() {
+                        if let Some(alert) = qdet.evaluate(&qs) {
+                            raised.push(alert);
+                        }
+                    }
+                }
+
+                if !raised.is_empty() {
+                    if let Ok(store) = engine.storage.lock() {
+                        for mut alert in raised {
+                            if let Ok(id) = store.insert_alert(&alert) {
+                                alert.id = id;
+                                let _ = engine.events_tx.send(DaemonEvent::AlertRaised(alert));
+                            }
+                        }
+                    }
+                }
+            }
+        });
     }
 
     fn spawn_aggregator(self: &Arc<Self>, mut raw_rx: mpsc::Receiver<RawTrafficEvent>) {
@@ -327,22 +551,42 @@ impl NetpaneEngine {
                 let parsed_ip = key.remote_ip.parse::<IpAddr>().ok();
                 let hostname = parsed_ip.and_then(|ip| self.dns.lookup(ip));
                 let country = parsed_ip.and_then(|ip| self.geo.lookup(ip).country_code);
+                let target_label = hostname.as_deref().unwrap_or(&key.remote_ip);
 
-                let Ok((app_id, is_new_app)) = store.upsert_app(
+                let Ok(outcome) = store.upsert_app(
                     &meta.exe_path,
                     &meta.display_name,
                     meta.publisher.as_deref(),
                     meta.sha256.as_deref(),
+                    meta.signature_status,
                     meta.icon_png.as_deref(),
                 ) else {
                     continue;
                 };
 
-                if is_new_app && !is_incognito {
-                    if let Ok(mut det) = self.detector.lock() {
-                        if let Some(mut alert) =
-                            det.observe_app(app_id, &meta.exe_path, &meta.display_name)
-                        {
+                if !is_incognito {
+                    if outcome.is_new {
+                        if let Ok(mut det) = self.first_access.lock() {
+                            if let Some(mut alert) = det.observe_app(
+                                outcome.app_id,
+                                &meta.exe_path,
+                                &meta.display_name,
+                                Some(target_label),
+                            ) {
+                                if let Ok(alert_id) = store.insert_alert(&alert) {
+                                    alert.id = alert_id;
+                                    new_alerts.push(alert);
+                                }
+                            }
+                        }
+                    } else if let Ok(mut bdet) = self.binary_change.lock() {
+                        if let Some(mut alert) = bdet.check_change(
+                            outcome.app_id,
+                            &meta.exe_path,
+                            &meta.display_name,
+                            outcome.previous_sha256.as_deref(),
+                            meta.sha256.as_deref(),
+                        ) {
                             if let Ok(alert_id) = store.insert_alert(&alert) {
                                 alert.id = alert_id;
                                 new_alerts.push(alert);
@@ -360,8 +604,8 @@ impl NetpaneEngine {
                     continue;
                 };
 
-                let app_row = app_totals.entry(app_id).or_insert_with(|| AppUsageRow {
-                    app_id,
+                let app_row = app_totals.entry(outcome.app_id).or_insert_with(|| AppUsageRow {
+                    app_id: outcome.app_id,
                     exe_path: meta.exe_path.clone(),
                     display_name: meta.display_name.clone(),
                     publisher: meta.publisher.clone(),
@@ -375,7 +619,7 @@ impl NetpaneEngine {
 
                 samples.push(TrafficSample {
                     bucket_ts: now_ts,
-                    app_id,
+                    app_id: outcome.app_id,
                     host_id,
                     protocol: key.protocol,
                     is_lan: key.is_lan,

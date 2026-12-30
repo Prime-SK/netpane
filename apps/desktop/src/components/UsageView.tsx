@@ -1,11 +1,12 @@
 import { useState } from "react";
-import { AppWindow, Download, Globe, Home } from "lucide-react";
+import { AppWindow, BellPlus, Download, Globe, Home } from "lucide-react";
 import {
   AppUsageRow,
   ExportFormat,
   HostUsageRow,
   NetworkScope,
   ProtocolUsageRow,
+  QuotaStatus,
   TrafficDirection,
 } from "../api/netpaneApi";
 import { formatBytes } from "../data/previewData";
@@ -22,9 +23,11 @@ interface UsageViewProps {
   protocols: ProtocolUsageRow[];
   scope: NetworkScope;
   direction: TrafficDirection;
+  quotaStatus: QuotaStatus | null;
   onScopeChange: (s: NetworkScope) => void;
   onDirectionChange: (d: TrafficDirection) => void;
   onExport: (format: ExportFormat) => void;
+  onOpenQuota: () => void;
 }
 
 const DEFAULT_ROWS = 18;
@@ -41,9 +44,11 @@ export function UsageView({
   protocols,
   scope,
   direction,
+  quotaStatus,
   onScopeChange,
   onDirectionChange,
   onExport,
+  onOpenQuota,
 }: UsageViewProps) {
   const [expandApps, setExpandApps] = useState(false);
   const [expandHosts, setExpandHosts] = useState(false);
@@ -82,11 +87,11 @@ export function UsageView({
     <div className="usage-layout">
       <div className="usage-summary-col">
         <div style={{ width: "100%" }}>
-          <div style={{ display: "flex", gap: 6, marginBottom: 14 }}>
+          <div style={{ display: "flex", gap: 5, marginBottom: 14 }}>
             <select
               aria-label="Network scope"
               className="scale-badge"
-              style={{ flex: 1 }}
+              style={{ flex: 1, minWidth: 0 }}
               value={scope}
               onChange={(e) => onScopeChange(e.target.value as NetworkScope)}
             >
@@ -97,14 +102,31 @@ export function UsageView({
             <select
               aria-label="Traffic direction"
               className="scale-badge"
-              style={{ flex: 1 }}
+              style={{ flex: 1, minWidth: 0 }}
               value={direction}
               onChange={(e) => onDirectionChange(e.target.value as TrafficDirection)}
             >
-              <option value="both">↓↑ Both</option>
+              <option value="both">↓↑</option>
               <option value="incoming">↓ In</option>
               <option value="outgoing">↑ Out</option>
             </select>
+            <button
+              type="button"
+              className="scale-badge"
+              title={
+                quotaStatus?.quota
+                  ? `Data Cap: ${quotaStatus.percent_used}% used`
+                  : "Set Bandwidth Data Cap & Alert"
+              }
+              style={
+                quotaStatus?.quota?.enabled
+                  ? { borderColor: "var(--accent-blue)", color: "#93c5fd" }
+                  : undefined
+              }
+              onClick={onOpenQuota}
+            >
+              <BellPlus size={13} />
+            </button>
           </div>
 
           <div style={{ textAlign: "center" }}>

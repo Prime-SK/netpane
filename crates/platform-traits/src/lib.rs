@@ -2,7 +2,9 @@
 //! plug cleanly into the shared Netpane engine.
 
 use async_trait::async_trait;
-use netpane_core_model::{FirewallAction, FirewallMode, LanDevice, ProtocolKind};
+use netpane_core_model::{
+    FirewallAction, FirewallMode, LanDevice, ProtocolKind, SignatureStatus,
+};
 use thiserror::Error;
 use tokio::sync::mpsc;
 
@@ -38,6 +40,7 @@ pub struct ProcessMetadata {
     pub display_name: String,
     pub publisher: Option<String>,
     pub sha256: Option<String>,
+    pub signature_status: SignatureStatus,
     pub icon_png: Option<Vec<u8>>,
 }
 

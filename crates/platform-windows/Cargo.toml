@@ -12,6 +12,7 @@ workspace = true
 async-trait.workspace = true
 chrono.workspace = true
 netpane-core-model.workspace = true
+netpane-detector.workspace = true
 netpane-platform-traits.workspace = true
 png.workspace = true
 sha2.workspace = true

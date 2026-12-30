@@ -163,6 +163,32 @@ pub struct UsageSummary {
     pub publishers: Vec<PublisherUsageRow>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaPeriod {
+    Daily,
+    Weekly,
+    Monthly,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageQuota {
+    pub id: i64,
+    pub name: String,
+    pub limit_bytes: u64,
+    pub period: QuotaPeriod,
+    pub reset_day: u32,
+    pub warn_percent: u32,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuotaStatus {
+    pub quota: Option<UsageQuota>,
+    pub used_bytes: u64,
+    pub percent_used: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LanDevice {
     pub mac_addr: String,

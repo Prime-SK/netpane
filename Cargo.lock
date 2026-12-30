@@ -1908,6 +1908,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "netpane-core-model",
+ "netpane-detector",
  "netpane-platform-traits",
  "png",
  "sha2 0.10.9",

@@ -1,20 +1,22 @@
 //! Tauri v2 desktop backend for Netpane.
 //!
-//! Connects automatically to an already-running `netpane-daemon` over Windows Named Pipe,
-//! or launches an embedded local `NetpaneEngine` in-process so launching Netpane works
-//! immediately out of the box with zero extra setup.
+//! Connects automatically to an already-running elevated `netpane-daemon` over Windows Named Pipe,
+//! or launches an embedded local `NetpaneEngine` in-process so Netpane works out of the box.
+//! Manages the main window, the floating always-on-top Mini Graph window, and the System Tray.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use netpane_core_model::{
-    AlertEvent, CaptureMode, DaemonStatus, ExportFormat, FirewallMode, GraphSnapshot, IpcRequest,
-    IpcResponse, NetworkScope, ProtocolKind, TimeRange, TrafficDirection, UsageSummary,
+    AlertEvent, CaptureMode, DaemonStatus, ExportFormat, FirewallAction, FirewallMode,
+    FirewallSnapshot, GraphSnapshot, IpcRequest, IpcResponse, NetworkScope, ProtocolKind,
+    QuotaStatus, TimeRange, TrafficDirection, UsageQuota, UsageSummary,
 };
 use netpane_daemon::{default_db_path, ipc::try_pipe_request, NetpaneEngine};
 use tauri::{
-    menu::{Menu, MenuItem},
+    menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    Manager, State,
+    AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent,
 };
 use tokio::sync::RwLock;
 use tracing_subscriber::EnvFilter;
@@ -22,13 +24,12 @@ use tracing_subscriber::EnvFilter;
 #[derive(Default)]
 struct DesktopState {
     embedded: RwLock<Option<Arc<NetpaneEngine>>>,
+    minimize_to_tray: AtomicBool,
 }
 
 impl DesktopState {
     async fn dispatch(&self, req: IpcRequest) -> Result<IpcResponse, String> {
         if let Some(resp) = try_pipe_request(&req).await {
-            // If an embedded fallback was running earlier, stop it cleanly so only the
-            // elevated daemon writes to SQLite.
             if self.embedded.read().await.is_some() {
                 let mut guard = self.embedded.write().await;
                 if let Some(old) = guard.take() {
@@ -38,7 +39,6 @@ impl DesktopState {
             return Ok(resp);
         }
 
-        // Lazy-ensure embedded engine if no external daemon is listening
         {
             let guard = self.embedded.read().await;
             if let Some(engine) = guard.as_ref() {
@@ -67,6 +67,32 @@ impl DesktopState {
     }
 }
 
+fn open_or_toggle_mini_graph(app: &AppHandle) -> Result<bool, String> {
+    if let Some(win) = app.get_webview_window("mini-graph") {
+        let visible = win.is_visible().unwrap_or(false);
+        if visible {
+            let _ = win.hide();
+            return Ok(false);
+        }
+        let _ = win.show();
+        let _ = win.set_focus();
+        return Ok(true);
+    }
+
+    WebviewWindowBuilder::new(app, "mini-graph", WebviewUrl::App("index.html?view=mini".into()))
+        .title("Netpane Mini Viewer")
+        .inner_size(292.0, 102.0)
+        .min_inner_size(220.0, 82.0)
+        .resizable(true)
+        .decorations(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .build()
+        .map_err(|e| format!("Failed to create Mini Viewer window: {e}"))?;
+
+    Ok(true)
+}
+
 #[tauri::command]
 async fn get_daemon_status(state: State<'_, DesktopState>) -> Result<DaemonStatus, String> {
     match state.dispatch(IpcRequest::Ping).await? {
@@ -77,8 +103,11 @@ async fn get_daemon_status(state: State<'_, DesktopState>) -> Result<DaemonStatu
             uptime_secs: 0,
             collector_active: false,
             capture_mode: CaptureMode::Idle,
+            firewall_enabled: true,
+            wfp_enforced: false,
             firewall_mode: FirewallMode::ClickToBlock,
             incognito_enabled: false,
+            alerts_snoozed: false,
             connected_via_pipe: false,
             db_path: default_db_path().display().to_string(),
         }),
@@ -128,6 +157,91 @@ async fn query_usage(
 }
 
 #[tauri::command]
+async fn list_firewall_state(state: State<'_, DesktopState>) -> Result<FirewallSnapshot, String> {
+    match state.dispatch(IpcRequest::ListFirewallState).await? {
+        IpcResponse::FirewallState(snapshot) => Ok(snapshot),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected response for ListFirewallState".to_string()),
+    }
+}
+
+#[tauri::command]
+async fn set_firewall_enabled(state: State<'_, DesktopState>, enabled: bool) -> Result<(), String> {
+    match state
+        .dispatch(IpcRequest::SetFirewallEnabled { enabled })
+        .await?
+    {
+        IpcResponse::Ack => Ok(()),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected response for SetFirewallEnabled".to_string()),
+    }
+}
+
+#[tauri::command]
+async fn set_firewall_mode(
+    state: State<'_, DesktopState>,
+    mode: FirewallMode,
+) -> Result<(), String> {
+    match state.dispatch(IpcRequest::SetFirewallMode { mode }).await? {
+        IpcResponse::Ack => Ok(()),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected response for SetFirewallMode".to_string()),
+    }
+}
+
+#[tauri::command]
+async fn switch_firewall_profile(
+    state: State<'_, DesktopState>,
+    profile_id: i64,
+) -> Result<(), String> {
+    match state
+        .dispatch(IpcRequest::SwitchFirewallProfile { profile_id })
+        .await?
+    {
+        IpcResponse::Ack => Ok(()),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected response for SwitchFirewallProfile".to_string()),
+    }
+}
+
+#[tauri::command]
+async fn create_firewall_profile(
+    state: State<'_, DesktopState>,
+    name: String,
+    mode: FirewallMode,
+) -> Result<(), String> {
+    match state
+        .dispatch(IpcRequest::CreateFirewallProfile { name, mode })
+        .await?
+    {
+        IpcResponse::Ack => Ok(()),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected response for CreateFirewallProfile".to_string()),
+    }
+}
+
+#[tauri::command]
+async fn set_app_firewall_rule(
+    state: State<'_, DesktopState>,
+    profile_id: i64,
+    app_id: i64,
+    action: FirewallAction,
+) -> Result<(), String> {
+    match state
+        .dispatch(IpcRequest::SetAppFirewallRule {
+            profile_id,
+            app_id,
+            action,
+        })
+        .await?
+    {
+        IpcResponse::Ack => Ok(()),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected response for SetAppFirewallRule".to_string()),
+    }
+}
+
+#[tauri::command]
 async fn list_alerts(
     state: State<'_, DesktopState>,
     limit: u32,
@@ -149,6 +263,45 @@ async fn mark_alerts_read(state: State<'_, DesktopState>, ids: Vec<i64>) -> Resu
         IpcResponse::Ack => Ok(()),
         IpcResponse::Error { message } => Err(message),
         _ => Err("Unexpected response for MarkAlertsRead".to_string()),
+    }
+}
+
+#[tauri::command]
+async fn clear_alerts(state: State<'_, DesktopState>) -> Result<(), String> {
+    match state.dispatch(IpcRequest::ClearAlerts).await? {
+        IpcResponse::Ack => Ok(()),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected response for ClearAlerts".to_string()),
+    }
+}
+
+#[tauri::command]
+async fn set_alerts_snoozed(state: State<'_, DesktopState>, snoozed: bool) -> Result<(), String> {
+    match state
+        .dispatch(IpcRequest::SetAlertsSnoozed { snoozed })
+        .await?
+    {
+        IpcResponse::Ack => Ok(()),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected response for SetAlertsSnoozed".to_string()),
+    }
+}
+
+#[tauri::command]
+async fn get_quota_status(state: State<'_, DesktopState>) -> Result<QuotaStatus, String> {
+    match state.dispatch(IpcRequest::GetQuotaStatus).await? {
+        IpcResponse::Quota(status) => Ok(status),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected response for GetQuotaStatus".to_string()),
+    }
+}
+
+#[tauri::command]
+async fn save_quota(state: State<'_, DesktopState>, quota: UsageQuota) -> Result<(), String> {
+    match state.dispatch(IpcRequest::SaveQuota { quota }).await? {
+        IpcResponse::Ack => Ok(()),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected response for SaveQuota".to_string()),
     }
 }
 
@@ -190,6 +343,33 @@ async fn clear_history(state: State<'_, DesktopState>) -> Result<(), String> {
     }
 }
 
+#[tauri::command]
+async fn toggle_mini_graph(app: AppHandle) -> Result<bool, String> {
+    open_or_toggle_mini_graph(&app)
+}
+
+#[tauri::command]
+async fn hide_main_window(app: AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.hide();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn set_minimize_to_tray(
+    state: State<'_, DesktopState>,
+    enabled: bool,
+) -> Result<(), String> {
+    state.minimize_to_tray.store(enabled, Ordering::SeqCst);
+    Ok(())
+}
+
+#[tauri::command]
+async fn quit_app(app: AppHandle) {
+    app.exit(0);
+}
+
 pub fn run() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
@@ -200,20 +380,96 @@ pub fn run() {
 
     let builder = tauri::Builder::default()
         .manage(DesktopState::default())
+        .on_window_event(|window, event| {
+            if window.label() == "main" {
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    let state = window.state::<DesktopState>();
+                    if state.minimize_to_tray.load(Ordering::Relaxed) {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                }
+            }
+        })
         .setup(|app| {
             let show_item = MenuItem::with_id(app, "show", "Open Netpane", true, None::<&str>)?;
+            let mini_item =
+                MenuItem::with_id(app, "mini", "Show / Hide Mini Viewer", true, None::<&str>)?;
+            let sep1 = PredefinedMenuItem::separator(app)?;
+            let lockdown_item = MenuItem::with_id(
+                app,
+                "lockdown",
+                "Toggle Lockdown Mode",
+                true,
+                None::<&str>,
+            )?;
+            let incognito_item = MenuItem::with_id(
+                app,
+                "incognito",
+                "Toggle Incognito Mode",
+                true,
+                None::<&str>,
+            )?;
+            let sep2 = PredefinedMenuItem::separator(app)?;
             let quit_item = MenuItem::with_id(app, "quit", "Quit Netpane", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
+            let menu = Menu::with_items(
+                app,
+                &[
+                    &show_item,
+                    &mini_item,
+                    &sep1,
+                    &lockdown_item,
+                    &incognito_item,
+                    &sep2,
+                    &quit_item,
+                ],
+            )?;
 
             let mut tray = TrayIconBuilder::with_id("netpane-tray")
                 .menu(&menu)
-                .tooltip("Netpane — Visual Network Monitor")
+                .tooltip("Netpane — Visual Network Monitor & Firewall")
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "show" => {
                         if let Some(window) = app.get_webview_window("main") {
                             let _ = window.show();
                             let _ = window.set_focus();
                         }
+                    }
+                    "mini" => {
+                        let _ = open_or_toggle_mini_graph(app);
+                    }
+                    "lockdown" => {
+                        let handle = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let state = handle.state::<DesktopState>();
+                            if let Ok(IpcResponse::Pong(status)) =
+                                state.dispatch(IpcRequest::Ping).await
+                            {
+                                let next = if status.firewall_mode == FirewallMode::Lockdown {
+                                    FirewallMode::ClickToBlock
+                                } else {
+                                    FirewallMode::Lockdown
+                                };
+                                let _ = state
+                                    .dispatch(IpcRequest::SetFirewallMode { mode: next })
+                                    .await;
+                            }
+                        });
+                    }
+                    "incognito" => {
+                        let handle = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let state = handle.state::<DesktopState>();
+                            if let Ok(IpcResponse::Pong(status)) =
+                                state.dispatch(IpcRequest::Ping).await
+                            {
+                                let _ = state
+                                    .dispatch(IpcRequest::SetIncognito {
+                                        enabled: !status.incognito_enabled,
+                                    })
+                                    .await;
+                            }
+                        });
                     }
                     "quit" => app.exit(0),
                     _ => {}
@@ -238,7 +494,6 @@ pub fn run() {
 
             let _ = tray.build(app)?;
 
-            // Warm up embedded engine immediately if external daemon is not running
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let state = handle.state::<DesktopState>();
@@ -251,11 +506,25 @@ pub fn run() {
             get_daemon_status,
             query_graph,
             query_usage,
+            list_firewall_state,
+            set_firewall_enabled,
+            set_firewall_mode,
+            switch_firewall_profile,
+            create_firewall_profile,
+            set_app_firewall_rule,
             list_alerts,
             mark_alerts_read,
+            clear_alerts,
+            set_alerts_snoozed,
+            get_quota_status,
+            save_quota,
             set_incognito,
             export_usage,
-            clear_history
+            clear_history,
+            toggle_mini_graph,
+            hide_main_window,
+            set_minimize_to_tray,
+            quit_app
         ]);
 
     if let Err(err) = builder.run(tauri::generate_context!()) {

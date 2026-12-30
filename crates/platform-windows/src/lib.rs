@@ -11,6 +11,8 @@ pub mod icon;
 pub mod iphelper;
 pub mod pipe;
 pub mod process;
+pub mod security;
+pub mod wfp;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -25,6 +27,8 @@ use tokio::sync::mpsc;
 
 pub use dns::DnsCache;
 pub use process::{is_process_elevated, WindowsProcessInspector};
+pub use security::snapshot_system_integrity;
+pub use wfp::NativeWfpController;
 
 /// Dual-mode Windows collector:
 /// - Automatically starts native Windows ETW (`Microsoft-Windows-Kernel-Network` + DNS Client)

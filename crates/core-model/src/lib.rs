@@ -8,7 +8,9 @@ pub mod protocol;
 pub mod traffic;
 
 pub use alert::{AlertEvent, AlertKind, AlertSeverity};
-pub use firewall::{FirewallAction, FirewallMode, FirewallProfile, FirewallRule};
+pub use firewall::{
+    FirewallAction, FirewallAppRow, FirewallMode, FirewallProfile, FirewallRule, FirewallSnapshot,
+};
 pub use ipc::{
     CaptureMode, DaemonEvent, DaemonStatus, ExportFormat, IpcRequest, IpcResponse,
     PendingConnection,
@@ -16,6 +18,7 @@ pub use ipc::{
 pub use protocol::{classify_port, is_lan_ip, ProtocolKind};
 pub use traffic::{
     AppRecord, AppUsageRow, GraphSnapshot, HostRecord, HostUsageRow, LanDevice, NetworkScope,
-    ProtocolUsageRow, PublisherUsageRow, SignatureStatus, TimeRange, TimeResolution,
-    TrafficDirection, TrafficPoint, TrafficSample, TrafficTick, UsageSummary,
+    ProtocolUsageRow, PublisherUsageRow, QuotaPeriod, QuotaStatus, SignatureStatus, TimeRange,
+    TimeResolution, TrafficDirection, TrafficPoint, TrafficSample, TrafficTick, UsageQuota,
+    UsageSummary,
 };

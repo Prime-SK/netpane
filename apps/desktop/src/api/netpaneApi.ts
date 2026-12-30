@@ -3,14 +3,21 @@ export type NetworkScope = "all" | "wan" | "lan";
 export type TrafficDirection = "both" | "incoming" | "outgoing";
 export type ExportFormat = "csv" | "json";
 export type TimeResolution = "second" | "minute" | "hour";
+export type FirewallMode = "click_to_block" | "ask_to_connect" | "lockdown";
+export type FirewallAction = "allow" | "block";
+export type SignatureStatus = "verified" | "unsigned" | "invalid" | "unknown";
+export type QuotaPeriod = "daily" | "weekly" | "monthly";
 
 export interface DaemonStatus {
   version: string;
   uptime_secs: number;
   collector_active: boolean;
   capture_mode: CaptureMode;
-  firewall_mode: "click_to_block" | "ask_to_connect" | "lockdown";
+  firewall_enabled: boolean;
+  wfp_enforced: boolean;
+  firewall_mode: FirewallMode;
   incognito_enabled: boolean;
+  alerts_snoozed: boolean;
   connected_via_pipe: boolean;
   db_path: string;
 }
@@ -85,6 +92,36 @@ export interface UsageSummary {
   publishers: PublisherUsageRow[];
 }
 
+export interface FirewallProfile {
+  id: number;
+  name: string;
+  mode: FirewallMode;
+  is_active: boolean;
+}
+
+export interface FirewallAppRow {
+  app_id: number;
+  exe_path: string;
+  display_name: string;
+  publisher: string | null;
+  signature_status: SignatureStatus;
+  icon_data_url: string | null;
+  is_blocked: boolean;
+  is_active: boolean;
+  bytes_in: number;
+  bytes_out: number;
+  recent_hosts: string[];
+}
+
+export interface FirewallSnapshot {
+  enabled: boolean;
+  wfp_enforced: boolean;
+  active_profile_id: number;
+  mode: FirewallMode;
+  profiles: FirewallProfile[];
+  apps: FirewallAppRow[];
+}
+
 export interface AlertRecord {
   id: number;
   created_at: string;
@@ -95,6 +132,22 @@ export interface AlertRecord {
   app_id: number | null;
   host_id: number | null;
   is_read: boolean;
+}
+
+export interface UsageQuota {
+  id: number;
+  name: string;
+  limit_bytes: number;
+  period: QuotaPeriod;
+  reset_day: number;
+  warn_percent: number;
+  enabled: boolean;
+}
+
+export interface QuotaStatus {
+  quota: UsageQuota | null;
+  used_bytes: number;
+  percent_used: number;
 }
 
 export function isTauriRuntime(): boolean {
@@ -143,7 +196,41 @@ export async function fetchUsageSummary(params: {
   });
 }
 
-export async function fetchAlerts(limit = 100): Promise<AlertRecord[] | null> {
+export async function fetchFirewallState(): Promise<FirewallSnapshot | null> {
+  if (!isTauriRuntime()) return null;
+  return tauriInvoke<FirewallSnapshot>("list_firewall_state");
+}
+
+export async function setFirewallEnabledApi(enabled: boolean): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await tauriInvoke<void>("set_firewall_enabled", { enabled });
+}
+
+export async function setFirewallModeApi(mode: FirewallMode): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await tauriInvoke<void>("set_firewall_mode", { mode });
+}
+
+export async function switchFirewallProfileApi(profileId: number): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await tauriInvoke<void>("switch_firewall_profile", { profileId });
+}
+
+export async function createFirewallProfileApi(name: string, mode: FirewallMode): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await tauriInvoke<void>("create_firewall_profile", { name, mode });
+}
+
+export async function setAppFirewallRuleApi(
+  profileId: number,
+  appId: number,
+  action: FirewallAction,
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await tauriInvoke<void>("set_app_firewall_rule", { profileId, appId, action });
+}
+
+export async function fetchAlerts(limit = 200): Promise<AlertRecord[] | null> {
   if (!isTauriRuntime()) return null;
   return tauriInvoke<AlertRecord[]>("list_alerts", { limit, unreadOnly: false });
 }
@@ -151,6 +238,26 @@ export async function fetchAlerts(limit = 100): Promise<AlertRecord[] | null> {
 export async function markAlertsReadApi(ids: number[]): Promise<void> {
   if (!isTauriRuntime()) return;
   await tauriInvoke<void>("mark_alerts_read", { ids });
+}
+
+export async function clearAlertsApi(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await tauriInvoke<void>("clear_alerts");
+}
+
+export async function setAlertsSnoozedApi(snoozed: boolean): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await tauriInvoke<void>("set_alerts_snoozed", { snoozed });
+}
+
+export async function fetchQuotaStatus(): Promise<QuotaStatus | null> {
+  if (!isTauriRuntime()) return null;
+  return tauriInvoke<QuotaStatus>("get_quota_status");
+}
+
+export async function saveQuotaApi(quota: UsageQuota): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await tauriInvoke<void>("save_quota", { quota });
 }
 
 export async function setIncognitoApi(enabled: boolean): Promise<void> {
@@ -170,4 +277,24 @@ export async function exportUsageApi(
 export async function clearHistoryApi(): Promise<void> {
   if (!isTauriRuntime()) return;
   await tauriInvoke<void>("clear_history");
+}
+
+export async function toggleMiniGraphApi(): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  return tauriInvoke<boolean>("toggle_mini_graph");
+}
+
+export async function hideMainWindowApi(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await tauriInvoke<void>("hide_main_window");
+}
+
+export async function setMinimizeToTrayApi(enabled: boolean): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await tauriInvoke<void>("set_minimize_to_tray", { enabled });
+}
+
+export async function quitAppApi(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await tauriInvoke<void>("quit_app");
 }

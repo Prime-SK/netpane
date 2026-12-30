@@ -18,7 +18,8 @@ Follow these guardrails on every change to the Netpane workspace:
 - Render high-frequency graphs on HTML5 `<canvas>` with `requestAnimationFrame` throttling rather than re-rendering thousands of SVG DOM nodes every second.
 - Preserve Netpane's calm, high-contrast dark/light visual clarity: consistent spacing, tabular numerals (`font-variant-numeric: tabular-nums`) for byte rates so numbers never jitter horizontally.
 
-## 3. Verification & Documentation Loop
-- After adding or modifying crates, update `docs/architecture/MAP.md`.
+## 3. Verification, Documentation & Autonomous Git Workflow
+- After adding or modifying crates, update `docs/architecture/MAP.md` and `CHANGELOG.md`.
 - Record major technical trade-offs in `docs/adr/DECISIONS.md`.
 - Add deterministic JSON/trace fixtures in `fixtures/` whenever implementing new rollup, protocol classification, or security detector logic.
+- Manage Git autonomously on every feature or fix: work on a descriptive branch (`feat/...`, `fix/...`), make clean atomic Conventional Commits once clippy/tests/build pass, merge cleanly back into `main` with `--no-ff`, and delete merged local branches.

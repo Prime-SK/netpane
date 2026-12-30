@@ -16,8 +16,8 @@ Short log of major technical decisions and why they were chosen.
 - **Decision:** Use **GNU General Public License v3.0 or later** (`GPL-3.0-or-later`).
 - **Consequences:** Guarantees derivative forks stay open-source and maintains full license compatibility if optional `WinDivert` (LGPL-3.0 / GPL-2.0) support is enabled in Phase 3.
 
-## ADR-003: Split Privileged Daemon + Unprivileged Tauri v2 Desktop UI
-- **Status:** Accepted
+## ADR-003: Split Privileged Daemon + Unprivileged Desktop UI
+- **Status:** Partially Superseded by ADR-007 (Split Daemon architecture retained; Tauri v2/WebView2 UI replaced by Pure-Rust GPUI)
 - **Context:** Always-on network capture and WFP firewall rules require elevated privileges, while the desktop UI needs 60 FPS graphs, light/dark themes, and low tray memory.
 - **Decision:** Run a small Rust Windows Service (`netpane-daemon`) communicating over an ACL-locked Named Pipe with an unprivileged **Tauri v2** desktop UI (React + TypeScript + HTML5 Canvas).
 - **Consequences:** Zero UAC prompts to open the UI, tiny binary size (~10–15 MB), and ultra-low background RAM when minimized to the system tray.
@@ -40,7 +40,7 @@ Short log of major technical decisions and why they were chosen.
 - **Decision:** Build Windows Desktop to 100% completion (Phases 0–3) first while keeping `core-model`, `storage`, `detector`, and `geoip` strictly OS-agnostic so Android (Phase 4 via UniFFI + Kotlin Compose) reuses them directly.
 
 ## ADR-007: Pure-Rust Native Desktop UI with GPUI (`gpui-pre 0.3.14`)
-- **Status:** Accepted (supersedes the WebView2 UI portion of ADR-003 incrementally across Stages 1–7)
+- **Status:** Accepted (Cutover Complete — replaces Tauri v2 / WebView2 UI)
 - **Context:** Task Manager profiling showed `netpane-daemon.exe` uses only `13.7 MB` RAM (`0%` GPU), while Tauri v2's Chromium WebView2 runtime consumed `259–297 MB` RAM and `11–18%` GPU compared to GlassWire's `~87 MB` total (`0%` GPU). An initial `Iced 0.14` prototype lowered memory usage, but hit `iced_wgpu` solid-black shadow bugs over live canvases, non-CSS layout glitches, and softer `cosmic-text` rendering.
-- **Decision:** Build the replacement native Windows desktop UI in `apps/desktop-gpui` using **GPUI (`gpui-pre 0.3.14`, Zed's DirectX 11 + Windows DirectWrite + Taffy Flexbox framework — proven in Arke at `~26.8 MB` RAM, `0%` CPU, `0%` GPU)**. Reuse all 8 existing Rust backend crates unchanged, keep `apps/desktop` intact as a visual reference until Stage 7 cutover, and prove Stages 1–2 (Shell, Popovers, 60 FPS Graph, Scrubber, Mini Viewer, and System Tray) before migrating the remaining tabs.
-- **Consequences:** Native Windows ClearType typography, real `WindowControlArea` drag/maximize/Snap Layouts, GPU-shadowed `deferred(...)` popovers without clipping artifacts, full zero-window System Tray support, and browser-free memory/GPU footprint.
+- **Decision:** Replace the desktop frontend in `apps/desktop` with a 100% pure-Rust native Windows UI built on **GPUI (`gpui-pre 0.3.14`, Zed's DirectX 11 + Windows DirectWrite + Taffy Flexbox framework)**, reusing all 8 existing Rust backend crates unchanged and retiring Node.js/Tauri/WebView2 completely.
+- **Consequences:** Native Windows ClearType typography, real `WindowControlArea` drag/maximize/Snap Layouts, GPU-shadowed `deferred(...)` popovers without clipping artifacts, full zero-window System Tray support, standalone pure-Rust NSIS installer & CI, and ultra-low RAM/GPU footprint.

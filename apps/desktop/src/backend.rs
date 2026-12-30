@@ -142,7 +142,7 @@ pub fn png_to_render_image(png_bytes: &[u8]) -> Option<Arc<RenderImage>> {
 pub fn brand_logo_image() -> Option<Arc<RenderImage>> {
     static LOGO: OnceLock<Option<Arc<RenderImage>>> = OnceLock::new();
     LOGO.get_or_init(|| {
-        static PNG_BYTES: &[u8] = include_bytes!("../../desktop/src-tauri/icons/32x32.png");
+        static PNG_BYTES: &[u8] = include_bytes!("../../../assets/icons/32x32.png");
         png_to_render_image(PNG_BYTES)
     })
     .clone()

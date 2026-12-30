@@ -100,14 +100,14 @@ pub fn extract_exe_icon_png(exe_path: &str) -> Option<Vec<u8>> {
 
             // Convert BGRA -> RGBA and ensure legacy non-alpha icons remain visible
             let mut has_alpha = false;
-            for chunk in pixels.chunks_exact_mut(4) {
+            for chunk in pixels.as_chunks_mut::<4>().0 {
                 chunk.swap(0, 2);
                 if chunk[3] != 0 {
                     has_alpha = true;
                 }
             }
             if !has_alpha {
-                for chunk in pixels.chunks_exact_mut(4) {
+                for chunk in pixels.as_chunks_mut::<4>().0 {
                     if chunk[0] != 0 || chunk[1] != 0 || chunk[2] != 0 {
                         chunk[3] = 255;
                     }

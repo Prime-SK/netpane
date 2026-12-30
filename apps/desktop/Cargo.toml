@@ -1,13 +1,13 @@
 [package]
-name = "netpane-desktop-gpui"
+name = "netpane-desktop"
 version.workspace = true
 edition.workspace = true
-rust-version = "1.88"
+rust-version.workspace = true
 license.workspace = true
-description = "Pure-Rust native GPU desktop GUI for Netpane powered by GPUI (Zed's DirectX 11 + DirectWrite framework, zero WebView2)."
+description = "Pure-Rust native GPU desktop GUI for Netpane powered by GPUI (DirectX 11 + DirectWrite, zero WebView2)."
 
 [[bin]]
-name = "netpane-gpui"
+name = "netpane"
 path = "src/main.rs"
 
 [dependencies]

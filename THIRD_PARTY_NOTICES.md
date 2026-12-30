@@ -1,17 +1,16 @@
 # Third-Party Notices
 
-Netpane is built using open-source Rust crates, frontend packages, and offline reference datasets. Every direct and transitive dependency is tracked in `Cargo.lock` and `apps/desktop/package-lock.json`.
+Netpane is built using 100% open-source Rust crates and embedded offline reference datasets. Every direct and transitive dependency is tracked in `Cargo.lock`.
 
 ## Key Upstream Ecosystems
 
-- **Rust & Cargo Ecosystem** — MIT / Apache-2.0 licensed crates including `tokio`, `serde`, `rusqlite` (bundled SQLite — Public Domain), `thiserror`, `tracing`, `chrono`, and Microsoft's `windows` crate.
-- **Tauri v2** — MIT / Apache-2.0 licensed desktop framework.
-- **React / Vite / Tailwind CSS / Lucide Icons** — MIT / ISC licensed frontend tooling.
-- **Optional Future Datasets (Phase 3):**
-  - **DB-IP Lite / GeoLite2** — Offline IP-to-country lookup (will include exact attribution notice when bundled).
-  - **IEEE OUI Registry** — Offline MAC address vendor lookup (public registry).
-  - **WinDivert (Optional Backend, Phase 3)** — Dual-licensed `LGPL-3.0 / GPL-2.0`. If enabled, users retain the right to replace the dynamic library per LGPL-3.0 / GPL-3.0 terms.
+- **Rust & Cargo Ecosystem** — MIT / Apache-2.0 licensed crates including `tokio`, `serde`, `rusqlite` (bundled SQLite — Public Domain), `thiserror`, `tracing`, `chrono`, `rfd`, `arboard`, `tray-icon`, `resvg`, and Microsoft's `windows` crate.
+- **GPUI (`gpui-pre 0.3.14`)** — Apache-2.0 licensed GPU-accelerated Rust UI framework originally developed by Zed Industries (DirectX 11 + DirectWrite + Taffy Flexbox).
+- **Lucide Icons** — ISC licensed minimalist SVG icon paths embedded into `apps/desktop/src/assets.rs`.
+- **Offline Reference Data:**
+  - **IEEE OUI Registry** — Offline MAC address vendor prefixes (public registry).
+  - **Offline CIDR / Hostname GeoIP Table** — Local country lookup table inside `crates/geoip`.
 
 ## Independent Project Notice
 
-Netpane is an independent open-source project and is not affiliated with, endorsed by, or derived from any proprietary network monitor or firewall product.
+Netpane is an independent, clean-room open-source project written from scratch in Rust and is not affiliated with, endorsed by, or derived from any proprietary network monitor or firewall product.

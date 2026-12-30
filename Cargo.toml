@@ -9,14 +9,13 @@ members = [
     "crates/lan-scanner",
     "crates/geoip",
     "crates/daemon",
-    "apps/desktop/src-tauri",
-    "apps/desktop-gpui",
+    "apps/desktop",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.82"
+rust-version = "1.88"
 license = "GPL-3.0-or-later"
 
 [workspace.dependencies]
@@ -81,10 +80,6 @@ windows = { version = "0.59", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
-
-# Desktop (Tauri v2)
-tauri = { version = "2", features = ["tray-icon"] }
-tauri-build = { version = "2" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

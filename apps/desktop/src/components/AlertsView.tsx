@@ -42,6 +42,14 @@ function kindLabel(kind: string): string {
       return "Proxy settings monitor";
     case "bandwidth_quota_warning":
       return "Bandwidth quota";
+    case "unknown_lan_device":
+      return "New LAN device";
+    case "arp_spoofing_detected":
+      return "ARP spoofing guard";
+    case "evil_twin_wifi":
+      return "Evil Twin Wi-Fi guard";
+    case "suspicious_host":
+      return "Threat list guard";
     default:
       return "Security monitor";
   }

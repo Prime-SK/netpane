@@ -9,6 +9,7 @@ pub mod dns;
 pub mod etw;
 pub mod icon;
 pub mod iphelper;
+pub mod lan;
 pub mod network;
 pub mod pipe;
 pub mod process;
@@ -27,6 +28,7 @@ use netpane_platform_traits::{
 use tokio::sync::mpsc;
 
 pub use dns::DnsCache;
+pub use lan::{scan_local_network, LanScanResult};
 pub use network::{detect_active_network, DetectedNetwork};
 pub use process::{is_process_elevated, WindowsProcessInspector};
 pub use security::snapshot_system_integrity;

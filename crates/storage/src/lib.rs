@@ -3,6 +3,7 @@
 //! alert logging, and unlimited CSV/JSON export.
 
 mod firewall;
+mod lan;
 mod networks;
 mod schema;
 
@@ -993,6 +994,60 @@ mod tests {
             status.quota.as_ref().map(|q| q.limit_bytes),
             Some(1_000_000)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn persists_lan_devices_and_preserves_custom_labels_across_scans() -> Result<()> {
+        let mut store = Storage::open_in_memory()?;
+        let now = Utc::now();
+        store.upsert_lan_scan(&[
+            netpane_core_model::LanDevice {
+                mac_addr: "A4:83:E7:11:22:33".to_string(),
+                ip_addr: "192.168.1.20".to_string(),
+                hostname: Some("iphone.local".to_string()),
+                vendor: Some("Apple".to_string()),
+                custom_name: None,
+                device_kind: Some("phone".to_string()),
+                first_seen_at: now,
+                last_seen_at: now,
+                is_online: true,
+            },
+            netpane_core_model::LanDevice {
+                mac_addr: "50:C7:BF:00:00:01".to_string(),
+                ip_addr: "192.168.1.1".to_string(),
+                hostname: None,
+                vendor: Some("TP-Link".to_string()),
+                custom_name: None,
+                device_kind: Some("router".to_string()),
+                first_seen_at: now,
+                last_seen_at: now,
+                is_online: true,
+            },
+        ])?;
+
+        store.update_lan_device_label("a4:83:e7:11:22:33", Some("My iPhone"), Some("phone"))?;
+
+        // Second scan sees only router online; iPhone goes offline but keeps custom_name
+        store.upsert_lan_scan(&[netpane_core_model::LanDevice {
+            mac_addr: "50:C7:BF:00:00:01".to_string(),
+            ip_addr: "192.168.1.1".to_string(),
+            hostname: Some("router.lan".to_string()),
+            vendor: Some("TP-Link".to_string()),
+            custom_name: None,
+            device_kind: Some("router".to_string()),
+            first_seen_at: now,
+            last_seen_at: now,
+            is_online: true,
+        }])?;
+
+        let list = store.list_lan_devices()?;
+        assert_eq!(list.len(), 2);
+        assert!(list[0].is_online);
+        assert_eq!(list[0].ip_addr, "192.168.1.1");
+        assert!(!list[1].is_online);
+        assert_eq!(list[1].custom_name.as_deref(), Some("My iPhone"));
+        assert_eq!(store.list_known_lan_macs()?.len(), 2);
         Ok(())
     }
 }

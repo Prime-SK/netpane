@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use netpane_core_model::{
     AlertEvent, CaptureMode, DaemonStatus, ExportFormat, FirewallAction, FirewallMode,
-    FirewallSnapshot, GraphSnapshot, IpcRequest, IpcResponse, NetworkRecord, NetworkScope,
-    ProtocolKind, QuotaStatus, TimeRange, TrafficDirection, UsageQuota, UsageSummary,
+    FirewallSnapshot, GraphSnapshot, IpcRequest, IpcResponse, LanDevice, NetworkRecord,
+    NetworkScope, ProtocolKind, QuotaStatus, TimeRange, TrafficDirection, UsageQuota, UsageSummary,
 };
 use netpane_daemon::{default_db_path, ipc::try_pipe_request, NetpaneEngine};
 use tauri::{
@@ -41,8 +41,11 @@ impl DesktopState {
 
         {
             let guard = self.embedded.read().await;
-            if let Some(engine) = guard.as_ref() {
-                return Ok(engine.handle_request(req, false));
+            if let Some(engine) = guard.as_ref().cloned() {
+                drop(guard);
+                return tokio::task::spawn_blocking(move || engine.handle_request(req, false))
+                    .await
+                    .map_err(|e| format!("Engine task failed: {e}"));
             }
         }
 
@@ -374,6 +377,45 @@ async fn export_usage(
 }
 
 #[tauri::command]
+async fn list_lan_devices(state: State<'_, DesktopState>) -> Result<Vec<LanDevice>, String> {
+    match state.dispatch(IpcRequest::ListLanDevices).await? {
+        IpcResponse::LanDevices(devices) => Ok(devices),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected response for ListLanDevices".to_string()),
+    }
+}
+
+#[tauri::command]
+async fn scan_lan_now(state: State<'_, DesktopState>) -> Result<Vec<LanDevice>, String> {
+    match state.dispatch(IpcRequest::ScanLanNow).await? {
+        IpcResponse::LanDevices(devices) => Ok(devices),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected response for ScanLanNow".to_string()),
+    }
+}
+
+#[tauri::command]
+async fn update_lan_device(
+    state: State<'_, DesktopState>,
+    mac_addr: String,
+    custom_name: Option<String>,
+    device_kind: Option<String>,
+) -> Result<(), String> {
+    match state
+        .dispatch(IpcRequest::UpdateLanDevice {
+            mac_addr,
+            custom_name,
+            device_kind,
+        })
+        .await?
+    {
+        IpcResponse::Ack => Ok(()),
+        IpcResponse::Error { message } => Err(message),
+        _ => Err("Unexpected response for UpdateLanDevice".to_string()),
+    }
+}
+
+#[tauri::command]
 async fn clear_history(state: State<'_, DesktopState>) -> Result<(), String> {
     match state.dispatch(IpcRequest::ClearHistory).await? {
         IpcResponse::Ack => Ok(()),
@@ -553,6 +595,9 @@ pub fn run() {
             save_quota,
             set_incognito,
             export_usage,
+            list_lan_devices,
+            scan_lan_now,
+            update_lan_device,
             clear_history,
             toggle_mini_graph,
             hide_main_window,

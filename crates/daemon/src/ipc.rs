@@ -47,7 +47,14 @@ pub async fn run_pipe_server(engine: Arc<NetpaneEngine>) -> anyhow::Result<()> {
                 }
 
                 let response = match serde_json::from_slice::<IpcRequest>(&payload) {
-                    Ok(req) => eng.handle_request(req, true),
+                    Ok(req) => {
+                        let eng_bg = Arc::clone(&eng);
+                        tokio::task::spawn_blocking(move || eng_bg.handle_request(req, true))
+                            .await
+                            .unwrap_or_else(|e| IpcResponse::Error {
+                                message: format!("IPC task failed: {e}"),
+                            })
+                    }
                     Err(err) => IpcResponse::Error {
                         message: format!("Invalid IPC request: {err}"),
                     },
@@ -86,7 +93,12 @@ pub async fn try_pipe_request(req: &IpcRequest) -> Option<IpcResponse> {
     let payload = serde_json::to_vec(req).ok()?;
     let len_bytes = (payload.len() as u32).to_le_bytes();
 
-    tokio::time::timeout(Duration::from_millis(750), async {
+    let timeout = match req {
+        IpcRequest::ScanLanNow => Duration::from_secs(15),
+        _ => Duration::from_millis(1200),
+    };
+
+    tokio::time::timeout(timeout, async {
         client.write_all(&len_bytes).await.ok()?;
         client.write_all(&payload).await.ok()?;
         client.flush().await.ok()?;

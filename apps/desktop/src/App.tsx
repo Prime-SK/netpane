@@ -33,6 +33,7 @@ import {
   fetchDaemonStatus,
   fetchFirewallState,
   fetchGraphSnapshot,
+  fetchLanDevices,
   fetchNetworks,
   fetchQuotaStatus,
   fetchUsageSummary,
@@ -42,12 +43,14 @@ import {
   GraphSnapshot,
   hideMainWindowApi,
   isTauriRuntime,
+  LanDeviceRecord,
   markAlertsReadApi,
   NetworkRecord,
   NetworkScope,
   quitAppApi,
   QuotaStatus,
   saveQuotaApi,
+  scanLanNowApi,
   setAlertsSnoozedApi,
   setAppFirewallRuleApi,
   setFirewallEnabledApi,
@@ -58,6 +61,7 @@ import {
   switchFirewallProfileApi,
   toggleMiniGraphApi,
   TrafficDirection,
+  updateLanDeviceApi,
   UsageQuota,
   UsageSummary,
 } from "./api/netpaneApi";
@@ -84,7 +88,7 @@ import {
   UsageCalendarBar,
   UsageDateSelection,
 } from "./components/UsageCalendarBar";
-import { ThingsView } from "./components/StubTabs";
+import { ThingsView } from "./components/ThingsView";
 
 type MainTab = "graph" | "usage" | "things" | "firewall" | "alerts";
 type SubFilter = "all" | "apps" | "traffic" | "publishers";
@@ -266,6 +270,22 @@ export function App() {
   );
   const [selectedNetwork, setSelectedNetwork] = useState<string | null>(null);
   const [networks, setNetworks] = useState<NetworkRecord[]>(inTauri ? [] : FALLBACK_NETWORKS);
+  const [lanDevices, setLanDevices] = useState<LanDeviceRecord[]>(() =>
+    inTauri
+      ? []
+      : PREVIEW_LAN_DEVICES.map((d) => ({
+          mac_addr: d.mac,
+          ip_addr: d.ip,
+          hostname: d.name,
+          vendor: d.vendor,
+          custom_name: null,
+          device_kind: d.ip.endsWith(".1") ? "router" : "device",
+          first_seen_at: new Date().toISOString(),
+          last_seen_at: new Date().toISOString(),
+          is_online: d.online,
+        })),
+  );
+  const [scanningLan, setScanningLan] = useState(false);
 
   const [daemonStatus, setDaemonStatus] = useState<DaemonStatus | null>(null);
   const [graphSnap, setGraphSnap] = useState<GraphSnapshot | null>(null);
@@ -297,7 +317,7 @@ export function App() {
     const { startTs: usageStart, endTs: usageEnd } = resolveUsageTimeRange(usageSelection);
 
     try {
-      const [status, graph, usage, fw, dbAlerts, qStatus, netList] = await Promise.all([
+      const [status, graph, usage, fw, dbAlerts, qStatus, netList, lanList] = await Promise.all([
         fetchDaemonStatus(),
         fetchGraphSnapshot({
           startTs,
@@ -318,6 +338,7 @@ export function App() {
         fetchAlerts(200),
         fetchQuotaStatus(),
         fetchNetworks(),
+        fetchLanDevices(),
       ]);
 
       if (status) {
@@ -330,6 +351,7 @@ export function App() {
       if (fw) setFirewallSnap(fw);
       if (qStatus) setQuotaStatus(qStatus);
       if (netList) setNetworks(netList);
+      if (lanList) setLanDevices(lanList);
 
       if (dbAlerts) {
         setAlerts(dbAlerts);
@@ -585,6 +607,32 @@ export function App() {
 
   const handleSaveQuota = async (quota: UsageQuota) => {
     await saveQuotaApi(quota);
+    void refreshBackend();
+  };
+
+  const handleScanLanNow = async () => {
+    setScanningLan(true);
+    try {
+      const fresh = await scanLanNowApi();
+      if (fresh) setLanDevices(fresh);
+    } finally {
+      setScanningLan(false);
+    }
+  };
+
+  const handleUpdateLanDevice = async (
+    macAddr: string,
+    customName: string | null,
+    deviceKind: string | null,
+  ) => {
+    setLanDevices((prev) =>
+      prev.map((d) =>
+        d.mac_addr === macAddr
+          ? { ...d, custom_name: customName, device_kind: deviceKind ?? d.device_kind }
+          : d,
+      ),
+    );
+    await updateLanDeviceApi(macAddr, customName, deviceKind);
     void refreshBackend();
   };
 
@@ -1099,7 +1147,15 @@ export function App() {
           />
         )}
 
-        {tab === "things" && <ThingsView devices={PREVIEW_LAN_DEVICES} />}
+        {tab === "things" && (
+          <ThingsView
+            devices={lanDevices}
+            currentNetworkName={daemonStatus?.current_network_name ?? null}
+            scanning={scanningLan}
+            onScanNow={() => void handleScanLanNow()}
+            onUpdateDevice={handleUpdateLanDevice}
+          />
+        )}
 
         {tab === "alerts" && (
           <AlertsView

@@ -2256,6 +2256,212 @@ body,
   color: #fca5a5;
 }
 
+/* Things (LAN Scanner) Tab */
+.things-page {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-canvas);
+}
+
+.things-hero {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px 16px;
+  background: var(--bg-panel);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.things-hero-left {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.things-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.things-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.things-stat-pill {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+}
+
+.things-stat-pill.online {
+  border-color: rgba(34, 197, 94, 0.45);
+  color: #4ade80;
+}
+
+.things-subtitle {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.things-scan-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 6px;
+  border: 1px solid rgba(59, 130, 246, 0.5);
+  background: rgba(59, 130, 246, 0.16);
+  color: #dbeafe;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: transform 140ms var(--ease-out), background-color 140ms ease;
+}
+
+[data-theme="light"] .things-scan-btn {
+  background: #2563eb;
+  color: #ffffff;
+}
+
+.things-scan-btn:hover:not(:disabled) {
+  background: rgba(59, 130, 246, 0.26);
+}
+
+.things-scan-btn:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.things-scan-btn:disabled {
+  opacity: 0.65;
+  cursor: default;
+}
+
+@keyframes spinSlow {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.spin-icon {
+  animation: spinSlow 0.9s linear infinite;
+}
+
+.things-dev-cell {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.things-dev-ico {
+  width: 28px;
+  height: 28px;
+  border-radius: 6px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-subtle);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.things-dev-names {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.things-dev-primary {
+  font-weight: 500;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.things-dev-sub {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.things-mac {
+  font-family: Consolas, "Cascadia Mono", monospace;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.things-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+}
+
+.things-status.online {
+  color: #4ade80;
+}
+
+.things-status.offline {
+  color: var(--text-muted);
+}
+
+.things-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.things-edit-btn {
+  width: 26px;
+  height: 26px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.things-edit-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.things-edit-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.things-edit-row select,
+.things-edit-row input {
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  padding: 4px 7px;
+  color: var(--text-primary);
+  font-size: 12px;
+}
+
+.things-edit-row input {
+  width: 180px;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .cal-popover,
   .period-mode-menu,

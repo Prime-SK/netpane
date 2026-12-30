@@ -4,6 +4,7 @@ mod app;
 mod assets;
 mod backend;
 mod calendar;
+mod firewall_view;
 mod flags;
 mod format;
 mod graph_canvas;

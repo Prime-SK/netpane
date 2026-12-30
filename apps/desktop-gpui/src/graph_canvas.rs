@@ -665,3 +665,69 @@ pub fn mini_wave_element(samples: Vec<GraphSample>, now_secs: f64, peak: f64) ->
     )
     .size_full()
 }
+
+/// Synchronized 60 FPS subtle background traffic wave painted inside the Firewall hero banner.
+#[allow(clippy::too_many_arguments)]
+pub fn firewall_hero_wave_element(
+    samples: Vec<GraphSample>,
+    base_start_ts: f64,
+    base_end_ts: f64,
+    window_span_secs: f64,
+    bucket_secs: f64,
+    now_secs: f64,
+    paused: bool,
+    paused_at_secs: Option<f64>,
+    peak: f64,
+) -> impl IntoElement {
+    canvas(
+        move |_bounds, _window, _cx| samples,
+        move |bounds, samples, window, _cx| {
+            let w = f32::from(bounds.size.width);
+            let h = f32::from(bounds.size.height);
+            if samples.len() < 2 || w < 16.0 || h < 16.0 {
+                return;
+            }
+            let (left_ts, right_ts) = compute_timeline_bounds(
+                base_start_ts,
+                base_end_ts,
+                window_span_secs,
+                bucket_secs,
+                now_secs,
+                !paused,
+                paused_at_secs,
+            );
+            let span = (right_ts - left_ts).max(1.0);
+            let x_for_ts = |ts: f64| (((ts - left_ts) / span) as f32) * w;
+
+            paint_smooth_traffic_wave(
+                window,
+                bounds,
+                &samples,
+                |s| s.bytes_in,
+                x_for_ts,
+                8.0,
+                h,
+                peak,
+                rgba(0xf0c4198c).into(),
+                rgba(0xb4821024).into(),
+                rgba(0xfacc15a6).into(),
+                1.1,
+            );
+            paint_smooth_traffic_wave(
+                window,
+                bounds,
+                &samples,
+                |s| s.bytes_out,
+                x_for_ts,
+                8.0,
+                h,
+                peak,
+                rgba(0xe1265c85).into(),
+                rgba(0xb9234824).into(),
+                rgba(0xf43f5e99).into(),
+                1.1,
+            );
+        },
+    )
+    .size_full()
+}

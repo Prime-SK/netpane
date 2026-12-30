@@ -20,9 +20,16 @@ export interface DaemonStatus {
   firewall_mode: FirewallMode;
   incognito_enabled: boolean;
   alerts_snoozed: boolean;
+  threat_guard_enabled: boolean;
   connected_via_pipe: boolean;
+  running_as_service: boolean;
   current_network_name: string | null;
   db_path: string;
+  db_size_bytes: number;
+  cpu_percent: number;
+  ram_percent: number;
+  ram_used_mb: number;
+  ram_total_mb: number;
 }
 
 export interface NetworkRecord {
@@ -381,6 +388,11 @@ export async function exportUsageApi(
 export async function clearHistoryApi(): Promise<void> {
   if (!isTauriRuntime()) return;
   await tauriInvoke<void>("clear_history");
+}
+
+export async function vacuumDatabaseApi(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await tauriInvoke<void>("vacuum_database");
 }
 
 export async function fetchLanDevices(): Promise<LanDeviceRecord[] | null> {

@@ -22,7 +22,7 @@ use netpane_platform_traits::{RawTrafficEvent, TrafficCollector};
 use netpane_platform_windows::{
     detect_active_network, is_protected_from_blocking, lookup_virustotal_hash, scan_local_network,
     snapshot_system_integrity, DnsCache, NativeWfpController, WindowsEtwCollector,
-    WindowsProcessInspector,
+    WindowsHardwareMonitor, WindowsProcessInspector,
 };
 use netpane_storage::Storage;
 use tokio::sync::{broadcast, mpsc};
@@ -37,6 +37,18 @@ pub fn default_db_path() -> PathBuf {
     PathBuf::from("netpane.db")
 }
 
+/// Resolves the shared system-wide database path (`%ProgramData%\Netpane\netpane.db`) used when
+/// running as the `LOCAL SYSTEM` Windows Service.
+#[must_use]
+pub fn service_db_path() -> PathBuf {
+    if let Ok(program_data) = std::env::var("ProgramData") {
+        return PathBuf::from(program_data)
+            .join("Netpane")
+            .join("netpane.db");
+    }
+    default_db_path()
+}
+
 #[derive(Debug)]
 pub struct NetpaneEngine {
     db_path: PathBuf,
@@ -44,6 +56,7 @@ pub struct NetpaneEngine {
     collector: Arc<WindowsEtwCollector>,
     wfp: Arc<NativeWfpController>,
     inspector: Arc<WindowsProcessInspector>,
+    hardware: Arc<WindowsHardwareMonitor>,
     dns: Arc<DnsCache>,
     geo: Arc<OfflineGeoResolver>,
     threat_list: Arc<LocalThreatList>,
@@ -63,6 +76,7 @@ pub struct NetpaneEngine {
     current_network_is_wifi: Arc<AtomicBool>,
     pending_prompts: Arc<Mutex<Vec<PendingConnection>>>,
     session_allowed_paths: Arc<Mutex<HashSet<String>>>,
+    running_as_service: bool,
     running: Arc<AtomicBool>,
     started_at: Instant,
     events_tx: broadcast::Sender<DaemonEvent>,
@@ -77,10 +91,15 @@ struct FlowKey {
 }
 
 impl NetpaneEngine {
+    /// Opens persistent SQLite storage in interactive / embedded mode.
+    pub async fn start(db_path: PathBuf) -> Result<Arc<Self>> {
+        Self::start_with_mode(db_path, false).await
+    }
+
     /// Opens persistent SQLite storage, reconciles WFP firewall rules, starts the Windows
     /// collector (auto-selecting Elevated ETW or Standard IP Helper fallback), and spawns
-    /// the 1-second aggregator + 15-second system integrity watcher loops.
-    pub async fn start(db_path: PathBuf) -> Result<Arc<Self>> {
+    /// the 1-second aggregator + 15-second system integrity watcher + LAN watcher loops.
+    pub async fn start_with_mode(db_path: PathBuf, running_as_service: bool) -> Result<Arc<Self>> {
         let mut storage = Storage::open(&db_path)?;
         let data_dir = db_path.parent().map(PathBuf::from);
         let geo_csv = data_dir.as_ref().map(|d| d.join("geoip-country.csv"));
@@ -98,6 +117,8 @@ impl NetpaneEngine {
         let collector = Arc::new(WindowsEtwCollector::new(dns.clone()));
         let wfp = Arc::new(NativeWfpController::new());
         let inspector = Arc::new(WindowsProcessInspector::new());
+        let hardware = Arc::new(WindowsHardwareMonitor::new());
+        let _ = hardware.sample(); // Prime baseline CPU counters
         let first_access = Arc::new(Mutex::new(FirstAccessDetector::default()));
         let binary_change = Arc::new(Mutex::new(BinaryChangeDetector::default()));
         let integrity = Arc::new(Mutex::new(SystemIntegrityDetector::default()));
@@ -112,6 +133,7 @@ impl NetpaneEngine {
             collector,
             wfp,
             inspector,
+            hardware,
             dns,
             geo,
             threat_list,
@@ -131,6 +153,7 @@ impl NetpaneEngine {
             current_network_is_wifi: Arc::new(AtomicBool::new(false)),
             pending_prompts: Arc::new(Mutex::new(Vec::new())),
             session_allowed_paths: Arc::new(Mutex::new(HashSet::new())),
+            running_as_service,
             running: Arc::new(AtomicBool::new(true)),
             started_at: Instant::now(),
             events_tx,
@@ -316,6 +339,10 @@ impl NetpaneEngine {
     #[must_use]
     pub fn status(&self, connected_via_pipe: bool) -> DaemonStatus {
         let mode = self.collector.capture_mode();
+        let hw = self.hardware.sample();
+        let db_size_bytes = std::fs::metadata(&self.db_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
         DaemonStatus {
             version: env!("CARGO_PKG_VERSION").to_string(),
             uptime_secs: self.started_at.elapsed().as_secs(),
@@ -326,13 +353,20 @@ impl NetpaneEngine {
             firewall_mode: self.active_firewall_mode(),
             incognito_enabled: self.incognito.load(Ordering::Relaxed),
             alerts_snoozed: self.alerts_snoozed.load(Ordering::Relaxed),
+            threat_guard_enabled: self.threat_guard_enabled.load(Ordering::Relaxed),
             connected_via_pipe,
+            running_as_service: self.running_as_service,
             current_network_name: self
                 .current_network_name
                 .lock()
                 .ok()
                 .and_then(|n| n.clone()),
             db_path: self.db_path.display().to_string(),
+            db_size_bytes,
+            cpu_percent: hw.cpu_percent,
+            ram_percent: hw.ram_percent,
+            ram_used_mb: hw.ram_used_mb,
+            ram_total_mb: hw.ram_total_mb,
         }
     }
 
@@ -445,6 +479,19 @@ impl NetpaneEngine {
                     };
                 };
                 match guard.clear_history() {
+                    Ok(()) => IpcResponse::Ack,
+                    Err(e) => IpcResponse::Error {
+                        message: e.to_string(),
+                    },
+                }
+            }
+            IpcRequest::VacuumDatabase => {
+                let Ok(guard) = self.storage.lock() else {
+                    return IpcResponse::Error {
+                        message: "Storage lock poisoned".to_string(),
+                    };
+                };
+                match guard.vacuum() {
                     Ok(()) => IpcResponse::Ack,
                     Err(e) => IpcResponse::Error {
                         message: e.to_string(),

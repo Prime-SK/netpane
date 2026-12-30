@@ -32,8 +32,12 @@ jobs:
         working-directory: apps/desktop
         run: npm ci
 
-      - name: Build daemon binary
-        run: cargo build --release -p netpane-daemon
+      - name: Build daemon binary & stage installer resource
+        shell: pwsh
+        run: |
+          cargo build --release -p netpane-daemon
+          New-Item -ItemType Directory -Force -Path apps/desktop/src-tauri/resources | Out-Null
+          Copy-Item -Force target/release/netpane-daemon.exe apps/desktop/src-tauri/resources/netpane-daemon.exe
 
       - name: Build Tauri v2 Windows bundle
         uses: tauri-apps/tauri-action@v0
@@ -45,4 +49,4 @@ jobs:
           releaseName: "Netpane v__VERSION__"
           releaseBody: "See CHANGELOG.md for release details."
           releaseDraft: true
-          prerelease: true
+          prerelease: false

@@ -1,0 +1,27 @@
+name: Bug Report
+description: Report a crash, inaccurate network readout, or firewall issue in Netpane.
+labels: ["bug"]
+body:
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: Explain clearly what went wrong and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open Netpane on the Graph tab
+        2. Click...
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Windows & Netpane Version
+      placeholder: "Windows 11 24H2, Netpane v0.1.0"
+    validations:
+      required: true

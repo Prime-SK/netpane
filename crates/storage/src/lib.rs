@@ -1,0 +1,734 @@
+//! Local SQLite WAL persistence, real-time multi-resolution rollups (`1s` / `1m` / `1h`),
+//! alert logging, and unlimited CSV/JSON export engine.
+
+mod schema;
+
+use std::path::Path;
+
+use base64::Engine as _;
+use chrono::{TimeZone, Utc};
+use netpane_core_model::{
+    AlertEvent, AlertKind, AlertSeverity, AppUsageRow, GraphSnapshot, HostUsageRow, NetworkScope,
+    ProtocolKind, ProtocolUsageRow, PublisherUsageRow, TimeRange, TimeResolution, TrafficDirection,
+    TrafficPoint, TrafficSample, UsageSummary,
+};
+use rusqlite::{params, Connection};
+use thiserror::Error;
+
+const RETENTION_1S_SECS: i64 = 24 * 60 * 60;
+const RETENTION_1M_SECS: i64 = 30 * 24 * 60 * 60;
+
+#[derive(Debug, Error)]
+pub enum StorageError {
+    #[error("sqlite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("serialization error: {0}")]
+    Serde(#[from] serde_json::Error),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+pub type Result<T> = std::result::Result<T, StorageError>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MaintenanceReport {
+    pub pruned_1s: usize,
+    pub pruned_1m: usize,
+}
+
+#[derive(Debug)]
+pub struct Storage {
+    conn: Connection,
+}
+
+impl Storage {
+    /// Opens or creates a persistent SQLite WAL database on disk.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        if let Some(parent) = path.as_ref().parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let conn = Connection::open(path)?;
+        Self::init(conn)
+    }
+
+    /// Opens an isolated in-memory SQLite database (ideal for deterministic unit/replay tests).
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        Self::init(conn)
+    }
+
+    fn init(conn: Connection) -> Result<Self> {
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA foreign_keys = ON;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA busy_timeout = 5000;",
+        )?;
+        conn.execute_batch(schema::SCHEMA_V1)?;
+        Ok(Self { conn })
+    }
+
+    /// Inserts or updates a tracked application and returns `(app_id, is_new)`.
+    pub fn upsert_app(
+        &self,
+        exe_path: &str,
+        display_name: &str,
+        publisher: Option<&str>,
+        sha256: Option<&str>,
+        icon_png: Option<&[u8]>,
+    ) -> Result<(i64, bool)> {
+        let existed: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT id FROM apps WHERE exe_path = ?1",
+                params![exe_path],
+                |row| row.get(0),
+            )
+            .ok();
+
+        let now = Utc::now().timestamp();
+        self.conn.execute(
+            "INSERT INTO apps (exe_path, display_name, publisher, sha256, icon_png, first_seen_at, last_seen_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
+             ON CONFLICT(exe_path) DO UPDATE SET
+               display_name = excluded.display_name,
+               publisher = COALESCE(excluded.publisher, apps.publisher),
+               sha256 = COALESCE(excluded.sha256, apps.sha256),
+               icon_png = COALESCE(excluded.icon_png, apps.icon_png),
+               last_seen_at = excluded.last_seen_at",
+            params![exe_path, display_name, publisher, sha256, icon_png, now],
+        )?;
+
+        let id = match existed {
+            Some(id) => id,
+            None => self.conn.query_row(
+                "SELECT id FROM apps WHERE exe_path = ?1",
+                params![exe_path],
+                |row| row.get(0),
+            )?,
+        };
+        Ok((id, existed.is_none()))
+    }
+
+    /// Inserts or updates a tracked remote/local host and returns its primary key ID.
+    pub fn upsert_host(
+        &self,
+        ip_addr: &str,
+        hostname: Option<&str>,
+        is_lan: bool,
+        country_code: Option<&str>,
+    ) -> Result<i64> {
+        let now = Utc::now().timestamp();
+        let norm_host = hostname.unwrap_or("");
+        self.conn.execute(
+            "INSERT INTO hosts (ip_addr, hostname, is_lan, country_code, first_seen_at, last_seen_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5)
+             ON CONFLICT(ip_addr, hostname) DO UPDATE SET
+               country_code = COALESCE(excluded.country_code, hosts.country_code),
+               last_seen_at = excluded.last_seen_at",
+            params![ip_addr, norm_host, i32::from(is_lan), country_code, now],
+        )?;
+
+        let id = self.conn.query_row(
+            "SELECT id FROM hosts WHERE ip_addr = ?1 AND hostname = ?2",
+            params![ip_addr, norm_host],
+            |row| row.get(0),
+        )?;
+        Ok(id)
+    }
+
+    /// Records a single traffic sample across `1s`, `1m`, and `1h` rollup tables.
+    pub fn record_sample(&mut self, sample: &TrafficSample) -> Result<()> {
+        self.record_samples_batch(std::slice::from_ref(sample))
+    }
+
+    /// Records a batch of 1-second traffic samples inside a single atomic transaction,
+    /// maintaining exact real-time consistency across `traffic_1s`, `traffic_1m`, and `traffic_1h`.
+    pub fn record_samples_batch(&mut self, samples: &[TrafficSample]) -> Result<()> {
+        if samples.is_empty() {
+            return Ok(());
+        }
+
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt_1s = tx.prepare_cached(
+                "INSERT INTO traffic_1s (bucket_ts, app_id, host_id, protocol, is_lan, bytes_in, bytes_out)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(bucket_ts, app_id, host_id, protocol, is_lan) DO UPDATE SET
+                   bytes_in = traffic_1s.bytes_in + excluded.bytes_in,
+                   bytes_out = traffic_1s.bytes_out + excluded.bytes_out",
+            )?;
+            let mut stmt_1m = tx.prepare_cached(
+                "INSERT INTO traffic_1m (bucket_ts, app_id, host_id, protocol, is_lan, bytes_in, bytes_out)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(bucket_ts, app_id, host_id, protocol, is_lan) DO UPDATE SET
+                   bytes_in = traffic_1m.bytes_in + excluded.bytes_in,
+                   bytes_out = traffic_1m.bytes_out + excluded.bytes_out",
+            )?;
+            let mut stmt_1h = tx.prepare_cached(
+                "INSERT INTO traffic_1h (bucket_ts, app_id, host_id, protocol, is_lan, bytes_in, bytes_out)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(bucket_ts, app_id, host_id, protocol, is_lan) DO UPDATE SET
+                   bytes_in = traffic_1h.bytes_in + excluded.bytes_in,
+                   bytes_out = traffic_1h.bytes_out + excluded.bytes_out",
+            )?;
+
+            for sample in samples {
+                let proto = protocol_to_str(sample.protocol)?;
+                let is_lan = i32::from(sample.is_lan);
+                let b_in = sample.bytes_in as i64;
+                let b_out = sample.bytes_out as i64;
+                let ts_1m = (sample.bucket_ts / 60) * 60;
+                let ts_1h = (sample.bucket_ts / 3600) * 3600;
+
+                stmt_1s.execute(params![
+                    sample.bucket_ts,
+                    sample.app_id,
+                    sample.host_id,
+                    proto,
+                    is_lan,
+                    b_in,
+                    b_out
+                ])?;
+                stmt_1m.execute(params![
+                    ts_1m,
+                    sample.app_id,
+                    sample.host_id,
+                    proto,
+                    is_lan,
+                    b_in,
+                    b_out
+                ])?;
+                stmt_1h.execute(params![
+                    ts_1h,
+                    sample.app_id,
+                    sample.host_id,
+                    proto,
+                    is_lan,
+                    b_in,
+                    b_out
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Prunes expired high-resolution buckets while keeping `traffic_1h` forever.
+    pub fn run_maintenance(&self, now_ts: i64) -> Result<MaintenanceReport> {
+        let cutoff_1s = now_ts - RETENTION_1S_SECS;
+        let cutoff_1m = now_ts - RETENTION_1M_SECS;
+
+        let pruned_1s = self
+            .conn
+            .execute("DELETE FROM traffic_1s WHERE bucket_ts < ?1", params![cutoff_1s])?;
+        let pruned_1m = self
+            .conn
+            .execute("DELETE FROM traffic_1m WHERE bucket_ts < ?1", params![cutoff_1m])?;
+
+        Ok(MaintenanceReport {
+            pruned_1s,
+            pruned_1m,
+        })
+    }
+
+    /// Clears all recorded traffic history (used by privacy controls / Clear History).
+    pub fn clear_history(&mut self) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute_batch(
+            "DELETE FROM traffic_1s;
+             DELETE FROM traffic_1m;
+             DELETE FROM traffic_1h;",
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Returns the optimal rollup table and resolution for a requested time range.
+    #[must_use]
+    pub fn select_table(range: &TimeRange) -> (&'static str, TimeResolution) {
+        let span = (range.end_ts - range.start_ts).max(0);
+        if span <= 6 * 3600 {
+            ("traffic_1s", TimeResolution::Second)
+        } else if span <= 14 * 86_400 {
+            ("traffic_1m", TimeResolution::Minute)
+        } else {
+            ("traffic_1h", TimeResolution::Hour)
+        }
+    }
+
+    /// Queries the Graph tab series + synchronized Apps, Hosts, Traffic Types, and Publishers.
+    pub fn query_graph_snapshot(
+        &self,
+        range: &TimeRange,
+        app_id: Option<i64>,
+        protocol: Option<ProtocolKind>,
+        publisher: Option<&str>,
+    ) -> Result<GraphSnapshot> {
+        let (table, resolution) = Self::select_table(range);
+        let proto_filter = match protocol {
+            Some(p) => Some(protocol_to_str(p)?),
+            None => None,
+        };
+
+        let sql_points = format!(
+            "SELECT t.bucket_ts, SUM(t.bytes_in), SUM(t.bytes_out)
+             FROM {table} t
+             JOIN apps a ON a.id = t.app_id
+             WHERE t.bucket_ts >= ?1 AND t.bucket_ts <= ?2
+               AND (?3 IS NULL OR t.app_id = ?3)
+               AND (?4 IS NULL OR t.protocol = ?4)
+               AND (?5 IS NULL OR COALESCE(a.publisher, 'Unknown Publisher') = ?5)
+             GROUP BY t.bucket_ts
+             ORDER BY t.bucket_ts ASC"
+        );
+        let mut stmt = self.conn.prepare(&sql_points)?;
+        let points = stmt
+            .query_map(
+                params![range.start_ts, range.end_ts, app_id, proto_filter, publisher],
+                |row| {
+                    Ok(TrafficPoint {
+                        ts: row.get(0)?,
+                        bytes_in: row.get::<_, i64>(1)?.max(0) as u64,
+                        bytes_out: row.get::<_, i64>(2)?.max(0) as u64,
+                    })
+                },
+            )?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        let total_in = points.iter().map(|p| p.bytes_in).sum();
+        let total_out = points.iter().map(|p| p.bytes_out).sum();
+
+        let usage = self.query_usage(range, NetworkScope::All, TrafficDirection::Both)?;
+
+        Ok(GraphSnapshot {
+            range: range.clone(),
+            resolution,
+            total_in,
+            total_out,
+            points,
+            apps: usage.apps,
+            hosts: usage.hosts,
+            protocols: usage.protocols,
+            publishers: usage.publishers,
+        })
+    }
+
+    /// Queries the Usage tab summary (LAN/WAN totals + ranked Apps, Hosts, Traffic Types, Publishers).
+    pub fn query_usage(
+        &self,
+        range: &TimeRange,
+        scope: NetworkScope,
+        direction: TrafficDirection,
+    ) -> Result<UsageSummary> {
+        let (table, _) = Self::select_table(range);
+        let scope_clause = match scope {
+            NetworkScope::All => "",
+            NetworkScope::Wan => "AND t.is_lan = 0",
+            NetworkScope::Lan => "AND t.is_lan = 1",
+        };
+        let order_expr = match direction {
+            TrafficDirection::Incoming => "SUM(t.bytes_in)",
+            TrafficDirection::Outgoing => "SUM(t.bytes_out)",
+            TrafficDirection::Both => "(SUM(t.bytes_in) + SUM(t.bytes_out))",
+        };
+
+        let totals_sql = format!(
+            "SELECT
+                COALESCE(SUM(CASE WHEN t.is_lan = 1 THEN t.bytes_in ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN t.is_lan = 1 THEN t.bytes_out ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN t.is_lan = 0 THEN t.bytes_in ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN t.is_lan = 0 THEN t.bytes_out ELSE 0 END), 0)
+             FROM {table} t
+             WHERE t.bucket_ts >= ?1 AND t.bucket_ts <= ?2"
+        );
+        let (lan_in, lan_out, wan_in, wan_out): (u64, u64, u64, u64) = self.conn.query_row(
+            &totals_sql,
+            params![range.start_ts, range.end_ts],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?.max(0) as u64,
+                    row.get::<_, i64>(1)?.max(0) as u64,
+                    row.get::<_, i64>(2)?.max(0) as u64,
+                    row.get::<_, i64>(3)?.max(0) as u64,
+                ))
+            },
+        )?;
+
+        let (total_in, total_out) = match scope {
+            NetworkScope::All => (lan_in + wan_in, lan_out + wan_out),
+            NetworkScope::Wan => (wan_in, wan_out),
+            NetworkScope::Lan => (lan_in, lan_out),
+        };
+
+        let apps_sql = format!(
+            "SELECT a.id, a.exe_path, a.display_name, a.publisher,
+                    MAX(h.country_code), a.icon_png,
+                    SUM(t.bytes_in), SUM(t.bytes_out)
+             FROM {table} t
+             JOIN apps a ON a.id = t.app_id
+             JOIN hosts h ON h.id = t.host_id
+             WHERE t.bucket_ts >= ?1 AND t.bucket_ts <= ?2 {scope_clause}
+             GROUP BY a.id
+             ORDER BY {order_expr} DESC
+             LIMIT 100"
+        );
+        let mut app_stmt = self.conn.prepare(&apps_sql)?;
+        let apps = app_stmt
+            .query_map(params![range.start_ts, range.end_ts], |row| {
+                let icon_blob: Option<Vec<u8>> = row.get(5)?;
+                Ok(AppUsageRow {
+                    app_id: row.get(0)?,
+                    exe_path: row.get(1)?,
+                    display_name: row.get(2)?,
+                    publisher: row.get(3)?,
+                    country_code: row.get(4)?,
+                    icon_data_url: png_to_data_url(icon_blob.as_deref()),
+                    bytes_in: row.get::<_, i64>(6)?.max(0) as u64,
+                    bytes_out: row.get::<_, i64>(7)?.max(0) as u64,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        // Merge multiple CDN/IPv6 endpoints that resolve to the same hostname into one row
+        let hosts_sql = format!(
+            "SELECT MIN(h.id),
+                    CASE WHEN LENGTH(h.hostname) > 0 THEN h.hostname ELSE h.ip_addr END AS host_label,
+                    MIN(h.ip_addr),
+                    MIN(h.is_lan),
+                    MAX(h.country_code),
+                    MAX(a.display_name),
+                    MAX(a.icon_png),
+                    SUM(t.bytes_in),
+                    SUM(t.bytes_out)
+             FROM {table} t
+             JOIN hosts h ON h.id = t.host_id
+             JOIN apps a ON a.id = t.app_id
+             WHERE t.bucket_ts >= ?1 AND t.bucket_ts <= ?2 {scope_clause}
+             GROUP BY host_label
+             ORDER BY {order_expr} DESC
+             LIMIT 150"
+        );
+        let mut host_stmt = self.conn.prepare(&hosts_sql)?;
+        let hosts = host_stmt
+            .query_map(params![range.start_ts, range.end_ts], |row| {
+                let icon_blob: Option<Vec<u8>> = row.get(6)?;
+                Ok(HostUsageRow {
+                    host_id: row.get(0)?,
+                    label: row.get(1)?,
+                    ip_addr: row.get(2)?,
+                    is_lan: row.get::<_, i32>(3)? != 0,
+                    country_code: row.get(4)?,
+                    primary_app_name: row.get(5)?,
+                    primary_app_icon: png_to_data_url(icon_blob.as_deref()),
+                    bytes_in: row.get::<_, i64>(7)?.max(0) as u64,
+                    bytes_out: row.get::<_, i64>(8)?.max(0) as u64,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        let proto_sql = format!(
+            "SELECT t.protocol, SUM(t.bytes_in), SUM(t.bytes_out)
+             FROM {table} t
+             WHERE t.bucket_ts >= ?1 AND t.bucket_ts <= ?2 {scope_clause}
+             GROUP BY t.protocol
+             ORDER BY {order_expr} DESC"
+        );
+        let mut proto_stmt = self.conn.prepare(&proto_sql)?;
+        let protocols = proto_stmt
+            .query_map(params![range.start_ts, range.end_ts], |row| {
+                let raw: String = row.get(0)?;
+                let kind: ProtocolKind =
+                    serde_json::from_str(&format!("\"{raw}\"")).unwrap_or(ProtocolKind::Other);
+                Ok(ProtocolUsageRow {
+                    protocol: kind,
+                    label: kind.display_name().to_string(),
+                    short_label: kind.short_label().to_string(),
+                    bytes_in: row.get::<_, i64>(1)?.max(0) as u64,
+                    bytes_out: row.get::<_, i64>(2)?.max(0) as u64,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        let pub_sql = format!(
+            "SELECT COALESCE(a.publisher, 'Unknown Publisher') AS pub_name,
+                    COUNT(DISTINCT a.id),
+                    SUM(t.bytes_in),
+                    SUM(t.bytes_out)
+             FROM {table} t
+             JOIN apps a ON a.id = t.app_id
+             WHERE t.bucket_ts >= ?1 AND t.bucket_ts <= ?2 {scope_clause}
+             GROUP BY pub_name
+             ORDER BY {order_expr} DESC
+             LIMIT 100"
+        );
+        let mut pub_stmt = self.conn.prepare(&pub_sql)?;
+        let publishers = pub_stmt
+            .query_map(params![range.start_ts, range.end_ts], |row| {
+                Ok(PublisherUsageRow {
+                    publisher: row.get(0)?,
+                    app_count: row.get::<_, i64>(1)?.max(0) as u32,
+                    bytes_in: row.get::<_, i64>(2)?.max(0) as u64,
+                    bytes_out: row.get::<_, i64>(3)?.max(0) as u64,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        Ok(UsageSummary {
+            range: range.clone(),
+            total_in,
+            total_out,
+            lan_in,
+            lan_out,
+            wan_in,
+            wan_out,
+            apps,
+            hosts,
+            protocols,
+            publishers,
+        })
+    }
+
+    /// Inserts a security/network alert and returns its persisted row ID.
+    pub fn insert_alert(&self, alert: &AlertEvent) -> Result<i64> {
+        let sev = serde_json::to_string(&alert.severity)?;
+        let kind = serde_json::to_string(&alert.kind)?;
+        self.conn.execute(
+            "INSERT INTO alerts (created_at, severity, kind, title, detail, app_id, host_id, is_read)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                alert.created_at.timestamp(),
+                sev.trim_matches('"'),
+                kind.trim_matches('"'),
+                alert.title,
+                alert.detail,
+                alert.app_id,
+                alert.host_id,
+                i32::from(alert.is_read)
+            ],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Lists chronological alerts (newest first).
+    pub fn list_alerts(&self, limit: u32, unread_only: bool) -> Result<Vec<AlertEvent>> {
+        let where_clause = if unread_only { "WHERE is_read = 0" } else { "" };
+        let sql = format!(
+            "SELECT id, created_at, severity, kind, title, detail, app_id, host_id, is_read
+             FROM alerts {where_clause}
+             ORDER BY created_at DESC, id DESC
+             LIMIT ?1"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(params![i64::from(limit.min(500))], |row| {
+                let ts: i64 = row.get(1)?;
+                let sev_raw: String = row.get(2)?;
+                let kind_raw: String = row.get(3)?;
+                let severity: AlertSeverity = serde_json::from_str(&format!("\"{sev_raw}\""))
+                    .unwrap_or(AlertSeverity::Info);
+                let kind: AlertKind = serde_json::from_str(&format!("\"{kind_raw}\""))
+                    .unwrap_or(AlertKind::FirstNetworkAccess);
+                let created_at = Utc.timestamp_opt(ts, 0).single().unwrap_or_else(Utc::now);
+                Ok(AlertEvent {
+                    id: row.get(0)?,
+                    created_at,
+                    severity,
+                    kind,
+                    title: row.get(4)?,
+                    detail: row.get(5)?,
+                    app_id: row.get(6)?,
+                    host_id: row.get(7)?,
+                    is_read: row.get::<_, i32>(8)? != 0,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Marks specified alert IDs (or all alerts if `ids` is empty) as read.
+    pub fn mark_alerts_read(&mut self, ids: &[i64]) -> Result<()> {
+        if ids.is_empty() {
+            self.conn.execute("UPDATE alerts SET is_read = 1", [])?;
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached("UPDATE alerts SET is_read = 1 WHERE id = ?1")?;
+            for id in ids {
+                stmt.execute(params![id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Exports usage summary for `range` as RFC-4180 CSV (unlimited & free).
+    pub fn export_usage_csv(&self, range: &TimeRange) -> Result<String> {
+        let summary = self.query_usage(range, NetworkScope::All, TrafficDirection::Both)?;
+        let mut out = String::from("category,name,extra,bytes_in,bytes_out,total_bytes\n");
+        for app in &summary.apps {
+            let pub_str = app.publisher.as_deref().unwrap_or("");
+            out.push_str(&format!(
+                "app,{},{},{},{},{}\n",
+                csv_escape(&app.display_name),
+                csv_escape(pub_str),
+                app.bytes_in,
+                app.bytes_out,
+                app.bytes_in + app.bytes_out
+            ));
+        }
+        for host in &summary.hosts {
+            let scope = if host.is_lan { "LAN" } else { "WAN" };
+            out.push_str(&format!(
+                "host,{},{},{},{},{}\n",
+                csv_escape(&host.label),
+                scope,
+                host.bytes_in,
+                host.bytes_out,
+                host.bytes_in + host.bytes_out
+            ));
+        }
+        for proto in &summary.protocols {
+            out.push_str(&format!(
+                "protocol,{},{},{},{},{}\n",
+                csv_escape(&proto.label),
+                csv_escape(&proto.short_label),
+                proto.bytes_in,
+                proto.bytes_out,
+                proto.bytes_in + proto.bytes_out
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Exports usage summary for `range` as pretty JSON.
+    pub fn export_usage_json(&self, range: &TimeRange) -> Result<String> {
+        let summary = self.query_usage(range, NetworkScope::All, TrafficDirection::Both)?;
+        Ok(serde_json::to_string_pretty(&summary)?)
+    }
+}
+
+fn png_to_data_url(png: Option<&[u8]>) -> Option<String> {
+    let bytes = png?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+    Some(format!("data:image/png;base64,{encoded}"))
+}
+
+fn protocol_to_str(protocol: ProtocolKind) -> Result<String> {
+    let raw = serde_json::to_string(&protocol)?;
+    Ok(raw.trim_matches('"').to_string())
+}
+
+fn csv_escape(field: &str) -> String {
+    if field.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", field.replace('"', "\"\""))
+    } else {
+        field.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(serde::Deserialize)]
+    struct FixtureFile {
+        samples: Vec<FixtureSample>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct FixtureSample {
+        bucket_ts: i64,
+        app_exe: String,
+        app_name: String,
+        publisher: Option<String>,
+        remote_ip: String,
+        hostname: Option<String>,
+        country_code: Option<String>,
+        protocol: ProtocolKind,
+        is_lan: bool,
+        bytes_in: u64,
+        bytes_out: u64,
+    }
+
+    #[test]
+    fn replays_fixture_verifies_rollups_scopes_and_csv_export() -> Result<()> {
+        let mut store = Storage::open_in_memory()?;
+        let fixture_raw = include_str!("../../../fixtures/sample_traffic_trace.json");
+        let fixture: FixtureFile = serde_json::from_str(fixture_raw)?;
+
+        let mut batch = Vec::new();
+        for item in &fixture.samples {
+            let (app_id, _) = store.upsert_app(
+                &item.app_exe,
+                &item.app_name,
+                item.publisher.as_deref(),
+                None,
+                None,
+            )?;
+            let host_id = store.upsert_host(
+                &item.remote_ip,
+                item.hostname.as_deref(),
+                item.is_lan,
+                item.country_code.as_deref(),
+            )?;
+            batch.push(TrafficSample {
+                bucket_ts: item.bucket_ts,
+                app_id,
+                host_id,
+                protocol: item.protocol,
+                is_lan: item.is_lan,
+                bytes_in: item.bytes_in,
+                bytes_out: item.bytes_out,
+            });
+        }
+        store.record_samples_batch(&batch)?;
+
+        // 1-second resolution query
+        let short_range = TimeRange {
+            start_ts: 1_767_038_390,
+            end_ts: 1_767_038_420,
+        };
+        let graph = store.query_graph_snapshot(&short_range, None, None, None)?;
+        assert_eq!(graph.resolution, TimeResolution::Second);
+        assert_eq!(graph.points.len(), 3);
+        assert_eq!(graph.total_in, 192_400);
+        assert_eq!(graph.total_out, 36_900);
+        assert_eq!(graph.publishers.len(), 3);
+
+        // Long-range query uses 1h rollup and matches exact totals
+        let long_range = TimeRange {
+            start_ts: 1_767_038_000 - (40 * 86_400),
+            end_ts: 1_767_038_500,
+        };
+        let long_graph = store.query_graph_snapshot(&long_range, None, None, None)?;
+        assert_eq!(long_graph.resolution, TimeResolution::Hour);
+        assert_eq!(long_graph.total_in, 192_400);
+        assert_eq!(long_graph.total_out, 36_900);
+
+        // Scope filter: WAN vs LAN
+        let wan_only = store.query_usage(&short_range, NetworkScope::Wan, TrafficDirection::Both)?;
+        assert_eq!(wan_only.total_in, 190_000);
+        assert_eq!(wan_only.lan_in, 2_400);
+        assert_eq!(wan_only.apps.len(), 2);
+
+        let csv = store.export_usage_csv(&short_range)?;
+        assert!(csv.contains("Brave Browser"));
+        assert!(csv.contains("storage.googleapis.com"));
+
+        // Maintenance prunes old 1s rows while keeping 1h forever
+        let report = store.run_maintenance(1_767_038_400 + (40 * 86_400))?;
+        assert_eq!(report.pruned_1s, 3);
+        assert_eq!(report.pruned_1m, 3);
+        let after_prune = store.query_graph_snapshot(&long_range, None, None, None)?;
+        assert_eq!(after_prune.total_in, 192_400);
+        Ok(())
+    }
+}

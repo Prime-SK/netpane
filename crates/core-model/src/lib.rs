@@ -1,0 +1,21 @@
+//! OS-agnostic domain models, IPC message contracts, and network classifiers shared
+//! across Netpane's daemon, storage engine, desktop UI, and future mobile targets.
+
+pub mod alert;
+pub mod firewall;
+pub mod ipc;
+pub mod protocol;
+pub mod traffic;
+
+pub use alert::{AlertEvent, AlertKind, AlertSeverity};
+pub use firewall::{FirewallAction, FirewallMode, FirewallProfile, FirewallRule};
+pub use ipc::{
+    CaptureMode, DaemonEvent, DaemonStatus, ExportFormat, IpcRequest, IpcResponse,
+    PendingConnection,
+};
+pub use protocol::{classify_port, is_lan_ip, ProtocolKind};
+pub use traffic::{
+    AppRecord, AppUsageRow, GraphSnapshot, HostRecord, HostUsageRow, LanDevice, NetworkScope,
+    ProtocolUsageRow, PublisherUsageRow, SignatureStatus, TimeRange, TimeResolution,
+    TrafficDirection, TrafficPoint, TrafficSample, TrafficTick, UsageSummary,
+};

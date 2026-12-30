@@ -1,0 +1,18 @@
+name: Feature Request
+description: Suggest a new monitoring, firewall, or UI capability for Netpane.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Goal
+      description: What are you trying to monitor, protect, or inspect?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: How should it look or behave in Netpane?
+    validations:
+      required: true

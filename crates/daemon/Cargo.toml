@@ -1,0 +1,32 @@
+[package]
+name = "netpane-daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+name = "netpane_daemon"
+path = "src/lib.rs"
+
+[[bin]]
+name = "netpane-daemon"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+directories.workspace = true
+netpane-core-model.workspace = true
+netpane-detector.workspace = true
+netpane-geoip.workspace = true
+netpane-platform-traits.workspace = true
+netpane-platform-windows.workspace = true
+netpane-storage.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

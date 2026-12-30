@@ -1,0 +1,127 @@
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::{
+    alert::AlertEvent,
+    firewall::{FirewallAction, FirewallMode, FirewallProfile, FirewallRule},
+    protocol::ProtocolKind,
+    traffic::{
+        GraphSnapshot, LanDevice, NetworkScope, TimeRange, TrafficDirection, TrafficTick,
+        UsageSummary,
+    },
+};
+
+/// Named Pipe path used on Windows between `netpane-daemon` and `netpane-desktop`.
+pub const WINDOWS_IPC_PIPE: &str = r"\\.\pipe\netpane-daemon-v1";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureMode {
+    /// Elevated Windows ETW (`Microsoft-Windows-Kernel-Network` + DNS Client) per-PID byte capture.
+    ElevatedEtw,
+    /// Unprivileged Windows IP Helper (`GetExtendedTcpTable` + `GetIfTable2`) fallback capture.
+    StandardFallback,
+    /// Collector not running.
+    Idle,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportFormat {
+    Csv,
+    Json,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonStatus {
+    pub version: String,
+    pub uptime_secs: u64,
+    pub collector_active: bool,
+    pub capture_mode: CaptureMode,
+    pub firewall_mode: FirewallMode,
+    pub incognito_enabled: bool,
+    pub connected_via_pipe: bool,
+    pub db_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingConnection {
+    pub prompt_id: Uuid,
+    pub exe_path: String,
+    pub display_name: String,
+    pub remote_host: String,
+    pub remote_port: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum IpcRequest {
+    Ping,
+    QueryGraph {
+        range: TimeRange,
+        app_id: Option<i64>,
+        protocol: Option<ProtocolKind>,
+        publisher: Option<String>,
+    },
+    QueryUsage {
+        range: TimeRange,
+        scope: NetworkScope,
+        direction: TrafficDirection,
+    },
+    ExportUsage {
+        range: TimeRange,
+        format: ExportFormat,
+    },
+    ClearHistory,
+    ListFirewallState,
+    SetAppFirewallRule {
+        profile_id: i64,
+        app_id: i64,
+        action: FirewallAction,
+    },
+    SetFirewallMode {
+        mode: FirewallMode,
+    },
+    ListAlerts {
+        limit: u32,
+        unread_only: bool,
+    },
+    MarkAlertsRead {
+        ids: Vec<i64>,
+    },
+    ListLanDevices,
+    SetIncognito {
+        enabled: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum IpcResponse {
+    Pong(DaemonStatus),
+    Graph(GraphSnapshot),
+    Usage(UsageSummary),
+    ExportedData {
+        format: ExportFormat,
+        content: String,
+    },
+    FirewallState {
+        mode: FirewallMode,
+        profiles: Vec<FirewallProfile>,
+        rules: Vec<FirewallRule>,
+    },
+    Alerts(Vec<AlertEvent>),
+    LanDevices(Vec<LanDevice>),
+    Ack,
+    Error {
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum DaemonEvent {
+    LiveTick(TrafficTick),
+    AlertRaised(AlertEvent),
+    AskToConnectPrompt(PendingConnection),
+}

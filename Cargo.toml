@@ -1,0 +1,93 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core-model",
+    "crates/storage",
+    "crates/platform-traits",
+    "crates/platform-windows",
+    "crates/detector",
+    "crates/lan-scanner",
+    "crates/geoip",
+    "crates/daemon",
+    "apps/desktop/src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+license = "GPL-3.0-or-later"
+
+[workspace.dependencies]
+# Internal workspace crates
+netpane-core-model = { path = "crates/core-model" }
+netpane-storage = { path = "crates/storage" }
+netpane-platform-traits = { path = "crates/platform-traits" }
+netpane-platform-windows = { path = "crates/platform-windows" }
+netpane-detector = { path = "crates/detector" }
+netpane-geoip = { path = "crates/geoip" }
+netpane-daemon = { path = "crates/daemon" }
+
+# Async & Runtime
+tokio = { version = "1.43", features = ["full"] }
+async-trait = "0.1"
+
+# Serialization & IPC
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+# Error handling & observability
+thiserror = "2.0"
+anyhow = "1.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+# Time, IDs, Hashing, Paths & Storage
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1.12", features = ["v4", "serde"] }
+rusqlite = { version = "0.33", features = ["bundled", "chrono"] }
+directories = "6.0"
+sha2 = "0.10"
+png = "0.18"
+base64 = "0.23"
+
+# Windows APIs (used strictly in platform-windows)
+windows = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_NetworkManagement_WindowsFilteringPlatform",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_Etw",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+    "Win32_System_Time",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+# Desktop (Tauri v2)
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-build = { version = "2" }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+todo = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+opt-level = 3

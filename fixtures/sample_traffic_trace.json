@@ -1,0 +1,44 @@
+{
+  "description": "Deterministic synthetic traffic trace for validating Netpane graph rendering, LAN vs WAN splits, and SQLite rollups without requiring live packet capture.",
+  "samples": [
+    {
+      "bucket_ts": 1767038400,
+      "app_exe": "C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe",
+      "app_name": "Brave Browser",
+      "publisher": "Brave Software, Inc.",
+      "remote_ip": "142.250.190.46",
+      "hostname": "storage.googleapis.com",
+      "country_code": "US",
+      "protocol": "https",
+      "is_lan": false,
+      "bytes_in": 148000,
+      "bytes_out": 24500
+    },
+    {
+      "bucket_ts": 1767038401,
+      "app_exe": "C:\\Program Files\\Microsoft VS Code\\Code.exe",
+      "app_name": "Visual Studio Code",
+      "publisher": "Microsoft Corporation",
+      "remote_ip": "140.82.121.6",
+      "hostname": "api.github.com",
+      "country_code": "US",
+      "protocol": "https",
+      "is_lan": false,
+      "bytes_in": 42000,
+      "bytes_out": 11200
+    },
+    {
+      "bucket_ts": 1767038402,
+      "app_exe": "C:\\Windows\\System32\\svchost.exe",
+      "app_name": "Host Process for Windows Services",
+      "publisher": "Microsoft Windows",
+      "remote_ip": "224.0.0.251",
+      "hostname": "mdns.local",
+      "country_code": null,
+      "protocol": "mdns",
+      "is_lan": true,
+      "bytes_in": 2400,
+      "bytes_out": 1200
+    }
+  ]
+}

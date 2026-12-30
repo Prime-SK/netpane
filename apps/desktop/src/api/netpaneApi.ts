@@ -10,6 +10,20 @@ export type SignatureStatus = "verified" | "unsigned" | "invalid" | "unknown";
 export type QuotaPeriod = "daily" | "weekly" | "monthly";
 export type NetworkAdapterKind = "wifi" | "ethernet" | "cellular" | "other";
 
+export interface ActiveNetworkInfo {
+  network_name: string;
+  adapter_name: string;
+  adapter_description: string;
+  adapter_kind: NetworkAdapterKind;
+  mac_addr: string | null;
+  ipv4_addr: string | null;
+  prefix_len: number | null;
+  ipv6_addr: string | null;
+  gateway_ip: string | null;
+  dns_servers: string[];
+  link_speed_mbps: number | null;
+}
+
 export interface DaemonStatus {
   version: string;
   uptime_secs: number;
@@ -24,6 +38,7 @@ export interface DaemonStatus {
   connected_via_pipe: boolean;
   running_as_service: boolean;
   current_network_name: string | null;
+  active_network: ActiveNetworkInfo | null;
   db_path: string;
   db_size_bytes: number;
   cpu_percent: number;

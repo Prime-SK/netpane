@@ -2569,6 +2569,184 @@ body,
   border: 1px solid var(--border-subtle);
 }
 
+/* Connected Network Details Card on Things Tab */
+.things-scan-meta {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.net-info-card {
+  background: var(--bg-panel);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.net-info-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 16px;
+  background: transparent;
+  border: none;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.net-info-head:hover {
+  background: rgba(255, 255, 255, 0.025);
+}
+
+.net-info-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.net-info-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.net-info-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px 28px;
+  padding: 2px 16px 14px;
+  border-top: 1px solid rgba(255, 255, 255, 0.04);
+}
+
+@media (max-width: 780px) {
+  .net-info-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.net-info-col {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding-top: 10px;
+}
+
+.net-info-row {
+  display: grid;
+  grid-template-columns: 98px 1fr;
+  gap: 10px;
+  align-items: baseline;
+  font-size: 12px;
+}
+
+.net-info-key {
+  color: var(--text-muted);
+}
+
+.net-info-val {
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.things-vendor-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.things-info-ico {
+  display: inline-flex;
+  color: var(--text-muted);
+  cursor: help;
+}
+
+/* Destructive Action Confirmation Dialog */
+.confirm-modal {
+  width: 410px;
+  max-width: calc(100vw - 32px);
+}
+
+.confirm-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+
+.confirm-icon-badge {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(59, 130, 246, 0.16);
+  color: #60a5fa;
+  flex-shrink: 0;
+}
+
+.confirm-icon-badge.danger {
+  background: rgba(239, 68, 68, 0.18);
+  color: #f87171;
+}
+
+.confirm-desc {
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  margin-bottom: 14px;
+}
+
+.danger-btn {
+  border: 1px solid rgba(239, 68, 68, 0.6);
+  border-radius: 5px;
+  background: #dc2626;
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 6px 14px;
+  cursor: pointer;
+  transition: filter 120ms ease, transform 120ms var(--ease-out);
+}
+
+.danger-btn:hover {
+  filter: brightness(1.08);
+}
+
+.danger-btn:active {
+  transform: scale(0.97);
+}
+
+/* Calm Action Confirmation Feedback Pill */
+.action-notice {
+  position: fixed;
+  left: 50%;
+  bottom: 22px;
+  transform: translateX(-50%);
+  padding: 7px 14px;
+  border-radius: 999px;
+  background: var(--bg-header);
+  border: 1px solid var(--border-strong);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 500;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+  z-index: 90;
+  pointer-events: none;
+  opacity: 1;
+  transition: opacity 160ms var(--ease-out), transform 160ms var(--ease-out);
+}
+
+@starting-style {
+  .action-notice {
+    opacity: 0;
+    transform: translateX(-50%) translateY(8px);
+  }
+}
+
 /* Hardware Activity Strip & Unified Settings Modal */
 .hw-pill {
   display: inline-flex;

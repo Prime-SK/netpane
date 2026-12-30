@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   Check,
   Copy,
@@ -64,6 +64,14 @@ export function SettingsModal({
   const [savedNotice, setSavedNotice] = useState(false);
   const [vacuuming, setVacuuming] = useState(false);
   const [copiedCmd, setCopiedCmd] = useState(false);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onClose]);
 
   const installCmd = "netpane-daemon.exe --install-service";
 

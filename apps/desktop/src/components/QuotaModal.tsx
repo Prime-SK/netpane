@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { X } from "lucide-react";
 import { QuotaPeriod, QuotaStatus, UsageQuota } from "../api/netpaneApi";
 import { formatBytes } from "../data/previewData";
@@ -20,6 +20,14 @@ export function QuotaModal({ status, onClose, onSave }: QuotaModalProps) {
   const [period, setPeriod] = useState<QuotaPeriod>(existing?.period ?? "monthly");
   const [warnPercent, setWarnPercent] = useState(existing?.warn_percent ?? 80);
   const [enabled, setEnabled] = useState(existing?.enabled ?? true);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onClose]);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();

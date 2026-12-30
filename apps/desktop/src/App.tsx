@@ -764,6 +764,11 @@ export function App() {
         {(tab === "graph" || tab === "usage") && (
           <TimeScrubber
             samples={overviewSamples}
+            bucketSecs={bucketSecs}
+            windowSpanSecs={windowSpanSecs}
+            baseStartTs={inTauri && graphSnap ? graphSnap.range.start_ts : startTs}
+            baseEndTs={inTauri && graphSnap ? graphSnap.range.end_ts : endTs}
+            paused={paused}
             startFrac={scrubRange[0]}
             endFrac={scrubRange[1]}
             onWindowChange={(s, e) => setScrubRange([s, e])}

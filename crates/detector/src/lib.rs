@@ -1,9 +1,9 @@
 //! Local security & anomaly alert detectors (100% on-device, zero telemetry).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use chrono::Utc;
-use netpane_core_model::{AlertEvent, AlertKind, AlertSeverity, QuotaStatus};
+use netpane_core_model::{AlertEvent, AlertKind, AlertSeverity, LanDevice, QuotaStatus};
 
 /// Detects when a previously unseen application makes its first network connection.
 #[derive(Debug, Default)]
@@ -245,6 +245,143 @@ impl BandwidthQuotaDetector {
     }
 }
 
+/// Snapshot produced by a single LAN / ARP discovery pass.
+#[derive(Debug, Clone, Default)]
+pub struct LanScanObservation {
+    pub network_key: Option<String>,
+    pub network_name: Option<String>,
+    pub is_wifi: bool,
+    pub gateway_ip: Option<String>,
+    pub gateway_mac: Option<String>,
+    pub devices: Vec<LanDevice>,
+}
+
+/// Detects unknown LAN devices joining your network, ARP spoofing (gateway/host IP flipping MAC),
+/// and Evil Twin Wi-Fi (same Wi-Fi SSID suddenly broadcasting from an unfamiliar gateway MAC).
+#[derive(Debug, Default)]
+pub struct LanSecurityDetector {
+    known_macs: HashSet<String>,
+    baseline_ready: bool,
+    ip_to_mac: HashMap<String, String>,
+    wifi_ssid_gateways: HashMap<String, HashSet<String>>,
+    alerted_arp_pairs: HashSet<(String, String)>,
+    alerted_evil_twins: HashSet<(String, String)>,
+}
+
+impl LanSecurityDetector {
+    #[must_use]
+    pub fn with_known_macs(macs: impl IntoIterator<Item = String>) -> Self {
+        let known_macs: HashSet<String> =
+            macs.into_iter().map(|m| m.to_ascii_uppercase()).collect();
+        let baseline_ready = !known_macs.is_empty();
+        Self {
+            known_macs,
+            baseline_ready,
+            ..Self::default()
+        }
+    }
+
+    pub fn evaluate(&mut self, obs: &LanScanObservation) -> Vec<AlertEvent> {
+        let mut alerts = Vec::new();
+        let net_label = obs.network_name.as_deref().unwrap_or("your local network");
+
+        // 1. Evil Twin Wi-Fi check: same Wi-Fi SSID suddenly backed by a different gateway MAC
+        if obs.is_wifi {
+            if let (Some(ssid), Some(gw_mac_raw)) =
+                (obs.network_name.as_deref(), obs.gateway_mac.as_deref())
+            {
+                let ssid_key = ssid.trim().to_ascii_lowercase();
+                let gw_mac = gw_mac_raw.to_ascii_uppercase();
+                let known_gws = self.wifi_ssid_gateways.entry(ssid_key.clone()).or_default();
+                if !known_gws.is_empty()
+                    && !known_gws.contains(&gw_mac)
+                    && self
+                        .alerted_evil_twins
+                        .insert((ssid_key.clone(), gw_mac.clone()))
+                {
+                    alerts.push(AlertEvent {
+                        id: 0,
+                        created_at: Utc::now(),
+                        severity: AlertSeverity::Warning,
+                        kind: AlertKind::EvilTwinWifi,
+                        title: format!("Possible Evil Twin Wi-Fi detected on '{ssid}'"),
+                        detail: format!(
+                            "Wi-Fi '{ssid}' now uses unfamiliar gateway MAC {gw_mac}. Verify you connected to your real router."
+                        ),
+                        app_id: None,
+                        host_id: None,
+                        is_read: false,
+                    });
+                }
+                known_gws.insert(gw_mac);
+            }
+        }
+
+        // 2. ARP Spoofing check on gateway IP + active LAN hosts
+        if let (Some(gw_ip), Some(gw_mac_raw)) =
+            (obs.gateway_ip.as_deref(), obs.gateway_mac.as_deref())
+        {
+            let gw_mac = gw_mac_raw.to_ascii_uppercase();
+            if let Some(prev_mac) = self.ip_to_mac.get(gw_ip) {
+                if prev_mac != &gw_mac
+                    && self
+                        .alerted_arp_pairs
+                        .insert((gw_ip.to_string(), gw_mac.clone()))
+                {
+                    alerts.push(AlertEvent {
+                        id: 0,
+                        created_at: Utc::now(),
+                        severity: AlertSeverity::Critical,
+                        kind: AlertKind::ArpSpoofingDetected,
+                        title: format!("Possible ARP spoofing on router {gw_ip}"),
+                        detail: format!(
+                            "Gateway {gw_ip} MAC address changed unexpectedly from {prev_mac} to {gw_mac} on {net_label}."
+                        ),
+                        app_id: None,
+                        host_id: None,
+                        is_read: false,
+                    });
+                }
+            }
+            self.ip_to_mac.insert(gw_ip.to_string(), gw_mac);
+        }
+
+        // 3. Unknown LAN Device discovery (skip noisy alerts on initial baseline scan)
+        for dev in &obs.devices {
+            let mac = dev.mac_addr.to_ascii_uppercase();
+            let is_new = self.known_macs.insert(mac.clone());
+            if is_new && self.baseline_ready {
+                let label = dev
+                    .custom_name
+                    .as_deref()
+                    .or(dev.hostname.as_deref())
+                    .or(dev.vendor.as_deref())
+                    .unwrap_or("Unknown device");
+                alerts.push(AlertEvent {
+                    id: 0,
+                    created_at: Utc::now(),
+                    severity: AlertSeverity::Info,
+                    kind: AlertKind::UnknownLanDevice,
+                    title: format!("New device joined {net_label}: {label} ({})", dev.ip_addr),
+                    detail: format!(
+                        "MAC: {mac} • Vendor: {}",
+                        dev.vendor.as_deref().unwrap_or("Unknown")
+                    ),
+                    app_id: None,
+                    host_id: None,
+                    is_read: false,
+                });
+            }
+        }
+
+        if !obs.devices.is_empty() {
+            self.baseline_ready = true;
+        }
+
+        alerts
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -333,5 +470,50 @@ mod tests {
             det.evaluate(&over).map(|a| a.severity),
             Some(AlertSeverity::Critical)
         );
+    }
+
+    #[test]
+    fn detects_new_lan_device_arp_spoof_and_evil_twin_wifi() {
+        let mut det = LanSecurityDetector::default();
+        let make_dev = |ip: &str, mac: &str, vendor: &str| LanDevice {
+            mac_addr: mac.to_string(),
+            ip_addr: ip.to_string(),
+            hostname: None,
+            vendor: Some(vendor.to_string()),
+            custom_name: None,
+            device_kind: Some("device".to_string()),
+            first_seen_at: Utc::now(),
+            last_seen_at: Utc::now(),
+            is_online: true,
+        };
+
+        // First scan sets baseline (no noisy alerts)
+        let first = det.evaluate(&LanScanObservation {
+            network_key: Some("wifi:homewifi".to_string()),
+            network_name: Some("HomeWiFi".to_string()),
+            is_wifi: true,
+            gateway_ip: Some("192.168.1.1".to_string()),
+            gateway_mac: Some("AA:BB:CC:00:00:01".to_string()),
+            devices: vec![make_dev("192.168.1.1", "AA:BB:CC:00:00:01", "TP-Link")],
+        });
+        assert!(first.is_empty());
+
+        // Second scan sees a brand-new phone + gateway MAC suddenly spoofed
+        let second = det.evaluate(&LanScanObservation {
+            network_key: Some("wifi:homewifi".to_string()),
+            network_name: Some("HomeWiFi".to_string()),
+            is_wifi: true,
+            gateway_ip: Some("192.168.1.1".to_string()),
+            gateway_mac: Some("DE:AD:BE:EF:00:99".to_string()),
+            devices: vec![
+                make_dev("192.168.1.1", "DE:AD:BE:EF:00:99", "Unknown"),
+                make_dev("192.168.1.44", "A4:83:E7:11:22:33", "Apple"),
+            ],
+        });
+        assert!(second.iter().any(|a| a.kind == AlertKind::EvilTwinWifi));
+        assert!(second
+            .iter()
+            .any(|a| a.kind == AlertKind::ArpSpoofingDetected));
+        assert!(second.iter().any(|a| a.kind == AlertKind::UnknownLanDevice));
     }
 }

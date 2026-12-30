@@ -25,6 +25,7 @@ netpane-storage = { path = "crates/storage" }
 netpane-platform-traits = { path = "crates/platform-traits" }
 netpane-platform-windows = { path = "crates/platform-windows" }
 netpane-detector = { path = "crates/detector" }
+netpane-lan-scanner = { path = "crates/lan-scanner" }
 netpane-geoip = { path = "crates/geoip" }
 netpane-daemon = { path = "crates/daemon" }
 

@@ -120,6 +120,12 @@ pub enum IpcRequest {
         quota: UsageQuota,
     },
     ListLanDevices,
+    ScanLanNow,
+    UpdateLanDevice {
+        mac_addr: String,
+        custom_name: Option<String>,
+        device_kind: Option<String>,
+    },
     SetIncognito {
         enabled: bool,
     },

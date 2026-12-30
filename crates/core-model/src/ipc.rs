@@ -6,8 +6,8 @@ use crate::{
     firewall::{FirewallAction, FirewallMode, FirewallSnapshot},
     protocol::ProtocolKind,
     traffic::{
-        GraphSnapshot, LanDevice, NetworkScope, QuotaStatus, TimeRange, TrafficDirection,
-        TrafficTick, UsageQuota, UsageSummary,
+        GraphSnapshot, LanDevice, NetworkRecord, NetworkScope, QuotaStatus, TimeRange,
+        TrafficDirection, TrafficTick, UsageQuota, UsageSummary,
     },
 };
 
@@ -44,6 +44,7 @@ pub struct DaemonStatus {
     pub incognito_enabled: bool,
     pub alerts_snoozed: bool,
     pub connected_via_pipe: bool,
+    pub current_network_name: Option<String>,
     pub db_path: String,
 }
 
@@ -65,15 +66,23 @@ pub enum IpcRequest {
         app_id: Option<i64>,
         protocol: Option<ProtocolKind>,
         publisher: Option<String>,
+        network_filter: Option<String>,
     },
     QueryUsage {
         range: TimeRange,
         scope: NetworkScope,
         direction: TrafficDirection,
+        network_filter: Option<String>,
     },
     ExportUsage {
         range: TimeRange,
         format: ExportFormat,
+        network_filter: Option<String>,
+    },
+    ListNetworks,
+    SetNetworkGroup {
+        network_id: i64,
+        group_name: Option<String>,
     },
     ClearHistory,
     ListFirewallState,
@@ -122,6 +131,7 @@ pub enum IpcResponse {
     Pong(DaemonStatus),
     Graph(GraphSnapshot),
     Usage(UsageSummary),
+    Networks(Vec<NetworkRecord>),
     ExportedData {
         format: ExportFormat,
         content: String,

@@ -36,6 +36,18 @@ export interface NetworkRecord {
   total_bytes: number;
 }
 
+export interface LanDeviceRecord {
+  mac_addr: string;
+  ip_addr: string;
+  hostname: string | null;
+  vendor: string | null;
+  custom_name: string | null;
+  device_kind: string | null;
+  first_seen_at: string;
+  last_seen_at: string;
+  is_online: boolean;
+}
+
 export interface TrafficPoint {
   ts: number;
   bytes_in: number;
@@ -318,6 +330,30 @@ export async function exportUsageApi(
 export async function clearHistoryApi(): Promise<void> {
   if (!isTauriRuntime()) return;
   await tauriInvoke<void>("clear_history");
+}
+
+export async function fetchLanDevices(): Promise<LanDeviceRecord[] | null> {
+  if (!isTauriRuntime()) return null;
+  return tauriInvoke<LanDeviceRecord[]>("list_lan_devices");
+}
+
+export async function scanLanNowApi(): Promise<LanDeviceRecord[] | null> {
+  if (!isTauriRuntime()) return null;
+  return tauriInvoke<LanDeviceRecord[]>("scan_lan_now");
+}
+
+export async function updateLanDeviceApi(
+  macAddr: string,
+  customName: string | null,
+  deviceKind: string | null,
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  const trimmed = customName?.trim() ?? "";
+  await tauriInvoke<void>("update_lan_device", {
+    macAddr,
+    customName: trimmed.length > 0 ? trimmed : null,
+    deviceKind,
+  });
 }
 
 export async function toggleMiniGraphApi(): Promise<boolean> {

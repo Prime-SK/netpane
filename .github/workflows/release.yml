@@ -5,6 +5,11 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional existing tag (e.g. v0.1.0) to upload built artifacts to"
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -23,15 +28,26 @@ jobs:
       - name: Cache Cargo registry & build
         uses: Swatinem/rust-cache@v2
 
+      - name: Ensure NSIS (makensis) is installed
+        shell: pwsh
+        run: |
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue) -and -not (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe")) {
+            choco install nsis -y --no-progress
+          }
+          if (Test-Path "C:\Program Files (x86)\NSIS") {
+            "C:\Program Files (x86)\NSIS" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+
       - name: Build release binaries, portable ZIP & NSIS installer
         shell: pwsh
-        run: .\scripts\build-windows-installer.ps1
+        run: .\scripts\build-windows-installer.ps1 -RequireInstaller
 
       - name: Publish GitHub Release artifacts
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
         uses: softprops/action-gh-release@v2
         with:
-          draft: true
+          tag_name: ${{ inputs.release_tag != '' && inputs.release_tag || github.ref_name }}
+          draft: false
           generate_release_notes: true
           files: |
             target/release/bundle/*.exe

@@ -1,13 +1,16 @@
 <#
 .SYNOPSIS
     Builds the pure-Rust Netpane Windows binaries (`netpane.exe` + `netpane-daemon.exe`),
-    portable release ZIP, and optional NSIS Windows Installer (.exe).
+    portable release ZIP, and Windows NSIS Installer (.exe).
 .DESCRIPTION
     Compiles both `netpane-daemon` and the native GPUI `netpane-desktop` app in release mode
     with zero Node.js or WebView2 dependencies, packages a portable ZIP under
-    `target/release/bundle/`, and builds `Netpane-<version>-x64-setup.exe` when `makensis`
-    is installed.
+    `target/release/bundle/`, and builds `Netpane-<version>-x64-setup.exe` via NSIS.
 #>
+param(
+    [switch]$RequireInstaller
+)
+
 $ErrorActionPreference = "Stop"
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
@@ -41,12 +44,30 @@ Compress-Archive -Path (Join-Path $stageDir "*") -DestinationPath $zipPath
 Remove-Item -Recurse -Force $stageDir
 Write-Host "Portable archive ready: $zipPath" -ForegroundColor Green
 
-$makensis = Get-Command makensis -ErrorAction SilentlyContinue
-if ($makensis) {
-    Write-Host "[3/3] Building Windows NSIS Installer (.exe)..." -ForegroundColor Cyan
-    & $makensis.Source "/DVERSION=$version" (Join-Path $repoRoot "installer\netpane.nsi")
+$makensisPath = $null
+$cmd = Get-Command makensis -ErrorAction SilentlyContinue
+if ($cmd) {
+    $makensisPath = $cmd.Source
+} else {
+    foreach ($candidate in @(
+        "C:\Program Files (x86)\NSIS\makensis.exe",
+        "C:\Program Files\NSIS\makensis.exe"
+    )) {
+        if (Test-Path $candidate) {
+            $makensisPath = $candidate
+            break
+        }
+    }
+}
+
+if ($makensisPath) {
+    Write-Host "[3/3] Building Windows NSIS Installer (.exe) via $makensisPath..." -ForegroundColor Cyan
+    & $makensisPath "/DVERSION=$version" (Join-Path $repoRoot "installer\netpane.nsi")
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     Write-Host "Installer ready under $bundleDir" -ForegroundColor Green
+} elseif ($RequireInstaller) {
+    Write-Error "makensis.exe was not found on PATH or in Program Files\NSIS, and -RequireInstaller was specified."
+    exit 1
 } else {
-    Write-Host "[3/3] Skipping NSIS .exe (makensis not found on PATH; portable ZIP was built cleanly)." -ForegroundColor Yellow
+    Write-Host "[3/3] Skipping NSIS .exe (makensis not found; portable ZIP was built cleanly)." -ForegroundColor Yellow
 }

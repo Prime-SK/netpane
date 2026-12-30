@@ -140,10 +140,8 @@ pub mod session {
             return;
         }
 
-        let payload = std::slice::from_raw_parts(
-            rec.UserData.cast::<u8>(),
-            usize::from(rec.UserDataLength),
-        );
+        let payload =
+            std::slice::from_raw_parts(rec.UserData.cast::<u8>(), usize::from(rec.UserDataLength));
         let provider = rec.EventHeader.ProviderId;
         let event_id = rec.EventHeader.EventDescriptor.Id;
 

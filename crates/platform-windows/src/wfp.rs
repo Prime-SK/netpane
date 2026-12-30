@@ -41,16 +41,16 @@ mod inner {
     use windows::core::{GUID, PCWSTR, PWSTR};
     use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SUCCESS, HANDLE};
     use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
-        FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0, FwpmFilterDeleteById0,
-        FwpmFreeMemory0, FwpmGetAppIdFromFileName0, FwpmSubLayerAdd0, FwpmTransactionAbort0,
-        FwpmTransactionBegin0, FwpmTransactionCommit0, FWP_ACTION_BLOCK, FWP_ACTION_PERMIT,
-        FWP_BYTE_BLOB, FWP_BYTE_BLOB_TYPE, FWP_CONDITION_VALUE0, FWP_CONDITION_VALUE0_0,
-        FWP_MATCH_EQUAL, FWP_UINT8, FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK, FWP_V6_ADDR_AND_MASK,
-        FWP_V6_ADDR_MASK, FWP_VALUE0, FWP_VALUE0_0, FWPM_CONDITION_ALE_APP_ID,
-        FWPM_CONDITION_IP_REMOTE_ADDRESS, FWPM_DISPLAY_DATA0, FWPM_FILTER0, FWPM_FILTER_CONDITION0,
-        FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6,
-        FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, FWPM_SESSION0,
-        FWPM_SESSION_FLAG_DYNAMIC, FWPM_SUBLAYER0,
+        FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0, FwpmFilterDeleteById0, FwpmFreeMemory0,
+        FwpmGetAppIdFromFileName0, FwpmSubLayerAdd0, FwpmTransactionAbort0, FwpmTransactionBegin0,
+        FwpmTransactionCommit0, FWPM_CONDITION_ALE_APP_ID, FWPM_CONDITION_IP_REMOTE_ADDRESS,
+        FWPM_DISPLAY_DATA0, FWPM_FILTER0, FWPM_FILTER_CONDITION0, FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+        FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
+        FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, FWPM_SESSION0, FWPM_SESSION_FLAG_DYNAMIC,
+        FWPM_SUBLAYER0, FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_BYTE_BLOB, FWP_BYTE_BLOB_TYPE,
+        FWP_CONDITION_VALUE0, FWP_CONDITION_VALUE0_0, FWP_MATCH_EQUAL, FWP_UINT8,
+        FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK, FWP_V6_ADDR_AND_MASK, FWP_V6_ADDR_MASK, FWP_VALUE0,
+        FWP_VALUE0_0,
     };
     use windows::Win32::System::Rpc::RPC_C_AUTHN_WINNT;
 
@@ -152,7 +152,9 @@ mod inner {
                         add_lockdown_block_filters(sess.engine.0, &mut new_ids)?;
                     } else {
                         for exe_path in blocked_exe_paths {
-                            if is_protected_from_blocking(exe_path) || !Path::new(exe_path).is_file() {
+                            if is_protected_from_blocking(exe_path)
+                                || !Path::new(exe_path).is_file()
+                            {
                                 continue;
                             }
                             add_app_block_filters(sess.engine.0, exe_path, &mut new_ids)?;
@@ -197,10 +199,11 @@ mod inner {
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
-        let mut sublayer_desc: Vec<u16> = "User-controlled per-app firewall rules managed by Netpane"
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
+        let mut sublayer_desc: Vec<u16> =
+            "User-controlled per-app firewall rules managed by Netpane"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
 
         // SAFETY: Buffers remain valid for the duration of `FwpmEngineOpen0` and `FwpmSubLayerAdd0`.
         unsafe {
@@ -262,7 +265,11 @@ mod inner {
 
         let rc = FwpmGetAppIdFromFileName0(PCWSTR(wide_path.as_ptr()), &mut app_id_ptr);
         if rc != ERROR_SUCCESS.0 || app_id_ptr.is_null() {
-            tracing::warn!(exe_path, rc, "Skipping WFP app rule: FwpmGetAppIdFromFileName0 failed");
+            tracing::warn!(
+                exe_path,
+                rc,
+                "Skipping WFP app rule: FwpmGetAppIdFromFileName0 failed"
+            );
             return Ok(());
         }
 
@@ -341,7 +348,10 @@ mod inner {
             },
         };
 
-        for layer in [FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4] {
+        for layer in [
+            FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+            FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
+        ] {
             let mut filter = FWPM_FILTER0 {
                 displayData: FWPM_DISPLAY_DATA0 {
                     name: PWSTR(name.as_mut_ptr()),
@@ -380,7 +390,10 @@ mod inner {
             },
         };
 
-        for layer in [FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6] {
+        for layer in [
+            FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+            FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
+        ] {
             let mut filter = FWPM_FILTER0 {
                 displayData: FWPM_DISPLAY_DATA0 {
                     name: PWSTR(name.as_mut_ptr()),
@@ -473,10 +486,16 @@ mod tests {
 
     #[test]
     fn protects_netpane_and_kernel_pseudo_paths_from_blocking() {
-        assert!(is_protected_from_blocking(r"D:\Projects\netpane\target\debug\netpane-daemon.exe"));
-        assert!(is_protected_from_blocking(r"C:\Program Files\Netpane\netpane-desktop.exe"));
+        assert!(is_protected_from_blocking(
+            r"D:\Projects\netpane\target\debug\netpane-daemon.exe"
+        ));
+        assert!(is_protected_from_blocking(
+            r"C:\Program Files\Netpane\netpane-desktop.exe"
+        ));
         assert!(is_protected_from_blocking("System"));
         assert!(is_protected_from_blocking("System Service (5288)"));
-        assert!(!is_protected_from_blocking(r"C:\Program Files\Brave\brave.exe"));
+        assert!(!is_protected_from_blocking(
+            r"C:\Program Files\Brave\brave.exe"
+        ));
     }
 }

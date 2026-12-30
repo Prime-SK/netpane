@@ -79,16 +79,20 @@ fn open_or_toggle_mini_graph(app: &AppHandle) -> Result<bool, String> {
         return Ok(true);
     }
 
-    WebviewWindowBuilder::new(app, "mini-graph", WebviewUrl::App("index.html?view=mini".into()))
-        .title("Netpane Mini Viewer")
-        .inner_size(292.0, 102.0)
-        .min_inner_size(220.0, 82.0)
-        .resizable(true)
-        .decorations(false)
-        .always_on_top(true)
-        .skip_taskbar(true)
-        .build()
-        .map_err(|e| format!("Failed to create Mini Viewer window: {e}"))?;
+    WebviewWindowBuilder::new(
+        app,
+        "mini-graph",
+        WebviewUrl::App("index.html?view=mini".into()),
+    )
+    .title("Netpane Mini Viewer")
+    .inner_size(292.0, 102.0)
+    .min_inner_size(220.0, 82.0)
+    .resizable(true)
+    .decorations(false)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .build()
+    .map_err(|e| format!("Failed to create Mini Viewer window: {e}"))?;
 
     Ok(true)
 }
@@ -392,10 +396,7 @@ async fn hide_main_window(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn set_minimize_to_tray(
-    state: State<'_, DesktopState>,
-    enabled: bool,
-) -> Result<(), String> {
+async fn set_minimize_to_tray(state: State<'_, DesktopState>, enabled: bool) -> Result<(), String> {
     state.minimize_to_tray.store(enabled, Ordering::SeqCst);
     Ok(())
 }
@@ -431,13 +432,8 @@ pub fn run() {
             let mini_item =
                 MenuItem::with_id(app, "mini", "Show / Hide Mini Viewer", true, None::<&str>)?;
             let sep1 = PredefinedMenuItem::separator(app)?;
-            let lockdown_item = MenuItem::with_id(
-                app,
-                "lockdown",
-                "Toggle Lockdown Mode",
-                true,
-                None::<&str>,
-            )?;
+            let lockdown_item =
+                MenuItem::with_id(app, "lockdown", "Toggle Lockdown Mode", true, None::<&str>)?;
             let incognito_item = MenuItem::with_id(
                 app,
                 "incognito",

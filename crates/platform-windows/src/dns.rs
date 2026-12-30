@@ -32,7 +32,10 @@ impl DnsCache {
 
     #[must_use]
     pub fn lookup(&self, ip: IpAddr) -> Option<String> {
-        self.entries.read().ok().and_then(|map| map.get(&ip).cloned())
+        self.entries
+            .read()
+            .ok()
+            .and_then(|map| map.get(&ip).cloned())
     }
 
     /// Refreshes local hostname mappings from the Windows OS DNS resolver cache without

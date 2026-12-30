@@ -10,9 +10,9 @@ use crate::{png_to_data_url, Result, Storage};
 impl Storage {
     /// Lists all firewall profiles (Home, Public Wi-Fi, Work, plus custom profiles).
     pub fn list_firewall_profiles(&self) -> Result<Vec<FirewallProfile>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, name, mode, is_active FROM firewall_profiles ORDER BY id ASC",
-        )?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, name, mode, is_active FROM firewall_profiles ORDER BY id ASC")?;
         let rows = stmt
             .query_map([], |row| {
                 let mode_raw: String = row.get(2)?;

@@ -185,9 +185,7 @@ impl NetpaneEngine {
         let (mode, blocked_paths) = match self.storage.lock() {
             Ok(store) => match store.active_firewall_profile() {
                 Ok(profile) => {
-                    let paths = store
-                        .list_blocked_exe_paths(profile.id)
-                        .unwrap_or_default();
+                    let paths = store.list_blocked_exe_paths(profile.id).unwrap_or_default();
                     (profile.mode, paths)
                 }
                 Err(_) => (FirewallMode::ClickToBlock, Vec::new()),
@@ -317,10 +315,14 @@ impl NetpaneEngine {
                 network_id,
                 group_name,
             } => {
-                let res = self.storage.lock().map_err(|e| e.to_string()).and_then(|s| {
-                    s.set_network_group(network_id, group_name.as_deref())
-                        .map_err(|e| e.to_string())
-                });
+                let res = self
+                    .storage
+                    .lock()
+                    .map_err(|e| e.to_string())
+                    .and_then(|s| {
+                        s.set_network_group(network_id, group_name.as_deref())
+                            .map_err(|e| e.to_string())
+                    });
                 match res {
                     Ok(()) => IpcResponse::Ack,
                     Err(message) => IpcResponse::Error { message },
@@ -394,10 +396,15 @@ impl NetpaneEngine {
                 IpcResponse::Ack
             }
             IpcRequest::SetFirewallMode { mode } => {
-                let res = self.storage.lock().map_err(|e| e.to_string()).and_then(|s| {
-                    let active = s.active_firewall_profile().map_err(|e| e.to_string())?;
-                    s.set_profile_mode(active.id, mode).map_err(|e| e.to_string())
-                });
+                let res = self
+                    .storage
+                    .lock()
+                    .map_err(|e| e.to_string())
+                    .and_then(|s| {
+                        let active = s.active_firewall_profile().map_err(|e| e.to_string())?;
+                        s.set_profile_mode(active.id, mode)
+                            .map_err(|e| e.to_string())
+                    });
                 match res {
                     Ok(()) => {
                         self.reconcile_wfp();
@@ -407,9 +414,11 @@ impl NetpaneEngine {
                 }
             }
             IpcRequest::SwitchFirewallProfile { profile_id } => {
-                let res = self.storage.lock().map_err(|e| e.to_string()).and_then(|mut s| {
-                    s.set_active_profile(profile_id).map_err(|e| e.to_string())
-                });
+                let res = self
+                    .storage
+                    .lock()
+                    .map_err(|e| e.to_string())
+                    .and_then(|mut s| s.set_active_profile(profile_id).map_err(|e| e.to_string()));
                 match res {
                     Ok(()) => {
                         self.reconcile_wfp();
@@ -419,12 +428,16 @@ impl NetpaneEngine {
                 }
             }
             IpcRequest::CreateFirewallProfile { name, mode } => {
-                let res = self.storage.lock().map_err(|e| e.to_string()).and_then(|mut s| {
-                    let id = s
-                        .create_firewall_profile(&name, mode)
-                        .map_err(|e| e.to_string())?;
-                    s.set_active_profile(id).map_err(|e| e.to_string())
-                });
+                let res = self
+                    .storage
+                    .lock()
+                    .map_err(|e| e.to_string())
+                    .and_then(|mut s| {
+                        let id = s
+                            .create_firewall_profile(&name, mode)
+                            .map_err(|e| e.to_string())?;
+                        s.set_active_profile(id).map_err(|e| e.to_string())
+                    });
                 match res {
                     Ok(()) => {
                         self.reconcile_wfp();
@@ -438,15 +451,19 @@ impl NetpaneEngine {
                 app_id,
                 action,
             } => {
-                let res = self.storage.lock().map_err(|e| e.to_string()).and_then(|s| {
-                    let target_profile = if profile_id > 0 {
-                        profile_id
-                    } else {
-                        s.active_firewall_profile().map_err(|e| e.to_string())?.id
-                    };
-                    s.set_app_firewall_rule(target_profile, app_id, action)
-                        .map_err(|e| e.to_string())
-                });
+                let res = self
+                    .storage
+                    .lock()
+                    .map_err(|e| e.to_string())
+                    .and_then(|s| {
+                        let target_profile = if profile_id > 0 {
+                            profile_id
+                        } else {
+                            s.active_firewall_profile().map_err(|e| e.to_string())?.id
+                        };
+                        s.set_app_firewall_rule(target_profile, app_id, action)
+                            .map_err(|e| e.to_string())
+                    });
                 match res {
                     Ok(()) => {
                         self.reconcile_wfp();
@@ -508,10 +525,14 @@ impl NetpaneEngine {
                 }
             }
             IpcRequest::SaveQuota { quota } => {
-                let res = self.storage.lock().map_err(|e| e.to_string()).and_then(|s| {
-                    s.save_quota(&quota).map_err(|e| e.to_string())?;
-                    Ok(())
-                });
+                let res = self
+                    .storage
+                    .lock()
+                    .map_err(|e| e.to_string())
+                    .and_then(|s| {
+                        s.save_quota(&quota).map_err(|e| e.to_string())?;
+                        Ok(())
+                    });
                 if let Ok(mut det) = self.quota_det.lock() {
                     det.reset();
                 }
@@ -692,16 +713,18 @@ impl NetpaneEngine {
                     continue;
                 };
 
-                let app_row = app_totals.entry(outcome.app_id).or_insert_with(|| AppUsageRow {
-                    app_id: outcome.app_id,
-                    exe_path: meta.exe_path.clone(),
-                    display_name: meta.display_name.clone(),
-                    publisher: meta.publisher.clone(),
-                    country_code: country.clone(),
-                    icon_data_url: None,
-                    bytes_in: 0,
-                    bytes_out: 0,
-                });
+                let app_row = app_totals
+                    .entry(outcome.app_id)
+                    .or_insert_with(|| AppUsageRow {
+                        app_id: outcome.app_id,
+                        exe_path: meta.exe_path.clone(),
+                        display_name: meta.display_name.clone(),
+                        publisher: meta.publisher.clone(),
+                        country_code: country.clone(),
+                        icon_data_url: None,
+                        bytes_in: 0,
+                        bytes_out: 0,
+                    });
                 app_row.bytes_in = app_row.bytes_in.saturating_add(b_in);
                 app_row.bytes_out = app_row.bytes_out.saturating_add(b_out);
 

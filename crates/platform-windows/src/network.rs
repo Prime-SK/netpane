@@ -18,21 +18,16 @@ pub fn detect_active_network() -> Option<DetectedNetwork> {
     let adapter_info = detect_primary_adapter();
     let nlm_name = query_nlm_connected_name();
 
-    let (adapter_kind, adapter_friendly, gateway_ip) = adapter_info.unwrap_or((
-        NetworkAdapterKind::Other,
-        String::new(),
-        None,
-    ));
+    let (adapter_kind, adapter_friendly, gateway_ip) =
+        adapter_info.unwrap_or((NetworkAdapterKind::Other, String::new(), None));
 
-    let display_name = nlm_name
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            if !adapter_friendly.trim().is_empty() {
-                Some(adapter_friendly.clone())
-            } else {
-                None
-            }
-        })?;
+    let display_name = nlm_name.filter(|s| !s.trim().is_empty()).or_else(|| {
+        if !adapter_friendly.trim().is_empty() {
+            Some(adapter_friendly.clone())
+        } else {
+            None
+        }
+    })?;
 
     // Build a stable key combining profile name & adapter kind so Wi-Fi and Ethernet
     // can be tracked cleanly and optionally grouped under one shared custom name.
@@ -42,10 +37,7 @@ pub fn detect_active_network() -> Option<DetectedNetwork> {
         NetworkAdapterKind::Cellular => "cellular",
         NetworkAdapterKind::Other => "other",
     };
-    let network_key = format!(
-        "{kind_slug}:{}",
-        display_name.trim().to_ascii_lowercase()
-    );
+    let network_key = format!("{kind_slug}:{}", display_name.trim().to_ascii_lowercase());
 
     Some(DetectedNetwork {
         network_key,
@@ -130,8 +122,10 @@ fn detect_primary_adapter() -> Option<(NetworkAdapterKind, String, Option<String
     use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
     use windows::Win32::Networking::WinSock::{AF_INET, AF_UNSPEC, SOCKADDR_IN};
 
-    let flags =
-        GAA_FLAG_SKIP_UNICAST | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_INCLUDE_GATEWAYS;
+    let flags = GAA_FLAG_SKIP_UNICAST
+        | GAA_FLAG_SKIP_ANYCAST
+        | GAA_FLAG_SKIP_MULTICAST
+        | GAA_FLAG_INCLUDE_GATEWAYS;
 
     // SAFETY: Standard two-call Win32 buffer sizing for `GetAdaptersAddresses`.
     unsafe {

@@ -118,10 +118,14 @@ fn read_active_dns_servers() -> Vec<String> {
         GAA_FLAG_SKIP_MULTICAST, GAA_FLAG_SKIP_UNICAST, IP_ADAPTER_ADDRESSES_LH,
     };
     use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
-    use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6};
+    use windows::Win32::Networking::WinSock::{
+        AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6,
+    };
 
-    let flags =
-        GAA_FLAG_SKIP_UNICAST | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_FRIENDLY_NAME;
+    let flags = GAA_FLAG_SKIP_UNICAST
+        | GAA_FLAG_SKIP_ANYCAST
+        | GAA_FLAG_SKIP_MULTICAST
+        | GAA_FLAG_SKIP_FRIENDLY_NAME;
 
     // SAFETY: Standard two-call Win32 buffer allocation; pointers walk linked lists inside `buf`.
     unsafe {
@@ -161,7 +165,8 @@ fn read_active_dns_servers() -> Vec<String> {
                         if family == AF_INET {
                             let sin = &*(sa.cast::<SOCKADDR_IN>());
                             let bytes = sin.sin_addr.S_un.S_addr.to_ne_bytes();
-                            let ip = IpAddr::V4(Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3]));
+                            let ip =
+                                IpAddr::V4(Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3]));
                             servers.push(ip.to_string());
                         } else if family == AF_INET6 {
                             let sin6 = &*(sa.cast::<SOCKADDR_IN6>());

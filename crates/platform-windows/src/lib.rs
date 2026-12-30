@@ -71,12 +71,14 @@ impl WindowsEtwCollector {
         let running_bg = self.running.clone();
         tokio::spawn(async move {
             let dns_first = dns_bg.clone();
-            let _ = tokio::task::spawn_blocking(move || dns_first.refresh_from_windows_cache()).await;
+            let _ =
+                tokio::task::spawn_blocking(move || dns_first.refresh_from_windows_cache()).await;
             let mut interval = tokio::time::interval(Duration::from_secs(20));
             while running_bg.load(Ordering::Relaxed) {
                 interval.tick().await;
                 let dns_tick = dns_bg.clone();
-                let _ = tokio::task::spawn_blocking(move || dns_tick.refresh_from_windows_cache()).await;
+                let _ = tokio::task::spawn_blocking(move || dns_tick.refresh_from_windows_cache())
+                    .await;
             }
         });
 
@@ -141,7 +143,11 @@ impl FirewallEngine for WindowsWfpFirewall {
     }
 
     async fn set_app_rule(&self, exe_path: &str, action: FirewallAction) -> Result<()> {
-        tracing::info!(exe_path, ?action, "WindowsWfpFirewall::set_app_rule queued for Phase 2");
+        tracing::info!(
+            exe_path,
+            ?action,
+            "WindowsWfpFirewall::set_app_rule queued for Phase 2"
+        );
         Err(PlatformError::Unsupported(
             "WFP app rules land in Phase 2".to_string(),
         ))

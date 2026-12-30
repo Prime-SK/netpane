@@ -28,10 +28,7 @@ pub struct InterfaceByteCounters {
 }
 
 /// Spawns a 1-second polling loop reading real Windows active sockets + live NIC throughput.
-pub fn spawn_iphelper_fallback(
-    tx: mpsc::Sender<RawTrafficEvent>,
-    running: Arc<AtomicBool>,
-) {
+pub fn spawn_iphelper_fallback(tx: mpsc::Sender<RawTrafficEvent>, running: Arc<AtomicBool>) {
     tokio::spawn(async move {
         let mut prev = read_interface_counters();
         let mut interval = tokio::time::interval(Duration::from_secs(1));
@@ -81,9 +78,7 @@ pub fn spawn_iphelper_fallback(
 #[cfg(windows)]
 #[must_use]
 pub fn read_interface_counters() -> InterfaceByteCounters {
-    use windows::Win32::NetworkManagement::IpHelper::{
-        FreeMibTable, GetIfTable2, MIB_IF_TABLE2,
-    };
+    use windows::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
     use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 
     let mut totals = InterfaceByteCounters::default();

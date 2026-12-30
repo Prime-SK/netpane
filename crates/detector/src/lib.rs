@@ -227,7 +227,10 @@ impl BandwidthQuotaDetector {
                 created_at: Utc::now(),
                 severity: AlertSeverity::Warning,
                 kind: AlertKind::BandwidthQuotaWarning,
-                title: format!("Bandwidth usage reached {}% of your cap", status.percent_used),
+                title: format!(
+                    "Bandwidth usage reached {}% of your cap",
+                    status.percent_used
+                ),
                 detail: format!(
                     "Quota '{}' reached {} of {} bytes (warning at {}%)",
                     quota.name, status.used_bytes, quota.limit_bytes, quota.warn_percent

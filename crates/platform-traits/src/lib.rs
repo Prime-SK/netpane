@@ -2,9 +2,7 @@
 //! plug cleanly into the shared Netpane engine.
 
 use async_trait::async_trait;
-use netpane_core_model::{
-    FirewallAction, FirewallMode, LanDevice, ProtocolKind, SignatureStatus,
-};
+use netpane_core_model::{FirewallAction, FirewallMode, LanDevice, ProtocolKind, SignatureStatus};
 use thiserror::Error;
 use tokio::sync::mpsc;
 

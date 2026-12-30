@@ -42,9 +42,7 @@ impl Storage {
     /// Sets or clears a shared custom group name for a network (e.g., grouping both
     /// "HomeWiFi_5G" and "Ethernet" under `"Home Network"`).
     pub fn set_network_group(&self, network_id: i64, group_name: Option<&str>) -> Result<()> {
-        let cleaned = group_name
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let cleaned = group_name.map(str::trim).filter(|s| !s.is_empty());
         self.conn.execute(
             "UPDATE networks SET group_name = ?1 WHERE id = ?2",
             params![cleaned, network_id],

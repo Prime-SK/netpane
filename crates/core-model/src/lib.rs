@@ -17,8 +17,8 @@ pub use ipc::{
 };
 pub use protocol::{classify_port, is_lan_ip, ProtocolKind};
 pub use traffic::{
-    AppRecord, AppUsageRow, GraphSnapshot, HostRecord, HostUsageRow, LanDevice,
-    NetworkAdapterKind, NetworkRecord, NetworkScope, ProtocolUsageRow, PublisherUsageRow,
-    QuotaPeriod, QuotaStatus, SignatureStatus, TimeRange, TimeResolution, TrafficDirection,
-    TrafficPoint, TrafficSample, TrafficTick, UsageQuota, UsageSummary,
+    AppRecord, AppUsageRow, GraphSnapshot, HostRecord, HostUsageRow, LanDevice, NetworkAdapterKind,
+    NetworkRecord, NetworkScope, ProtocolUsageRow, PublisherUsageRow, QuotaPeriod, QuotaStatus,
+    SignatureStatus, TimeRange, TimeResolution, TrafficDirection, TrafficPoint, TrafficSample,
+    TrafficTick, UsageQuota, UsageSummary,
 };

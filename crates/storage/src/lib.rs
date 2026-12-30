@@ -277,12 +277,14 @@ impl Storage {
         let cutoff_1s = now_ts - RETENTION_1S_SECS;
         let cutoff_1m = now_ts - RETENTION_1M_SECS;
 
-        let pruned_1s = self
-            .conn
-            .execute("DELETE FROM traffic_1s WHERE bucket_ts < ?1", params![cutoff_1s])?;
-        let pruned_1m = self
-            .conn
-            .execute("DELETE FROM traffic_1m WHERE bucket_ts < ?1", params![cutoff_1m])?;
+        let pruned_1s = self.conn.execute(
+            "DELETE FROM traffic_1s WHERE bucket_ts < ?1",
+            params![cutoff_1s],
+        )?;
+        let pruned_1m = self.conn.execute(
+            "DELETE FROM traffic_1m WHERE bucket_ts < ?1",
+            params![cutoff_1m],
+        )?;
 
         Ok(MaintenanceReport {
             pruned_1s,
@@ -348,7 +350,14 @@ impl Storage {
         let mut stmt = self.conn.prepare(&sql_points)?;
         let points = stmt
             .query_map(
-                params![range.start_ts, range.end_ts, app_id, proto_filter, publisher, norm_net],
+                params![
+                    range.start_ts,
+                    range.end_ts,
+                    app_id,
+                    proto_filter,
+                    publisher,
+                    norm_net
+                ],
                 |row| {
                     Ok(TrafficPoint {
                         ts: row.get(0)?,
@@ -604,8 +613,8 @@ impl Storage {
                 let ts: i64 = row.get(1)?;
                 let sev_raw: String = row.get(2)?;
                 let kind_raw: String = row.get(3)?;
-                let severity: AlertSeverity = serde_json::from_str(&format!("\"{sev_raw}\""))
-                    .unwrap_or(AlertSeverity::Info);
+                let severity: AlertSeverity =
+                    serde_json::from_str(&format!("\"{sev_raw}\"")).unwrap_or(AlertSeverity::Info);
                 let kind: AlertKind = serde_json::from_str(&format!("\"{kind_raw}\""))
                     .unwrap_or(AlertKind::FirstNetworkAccess);
                 let created_at = Utc.timestamp_opt(ts, 0).single().unwrap_or_else(Utc::now);
@@ -648,7 +657,12 @@ impl Storage {
         range: &TimeRange,
         network_filter: Option<&str>,
     ) -> Result<String> {
-        let summary = self.query_usage(range, NetworkScope::All, TrafficDirection::Both, network_filter)?;
+        let summary = self.query_usage(
+            range,
+            NetworkScope::All,
+            TrafficDirection::Both,
+            network_filter,
+        )?;
         let mut out = String::from("category,name,extra,bytes_in,bytes_out,total_bytes\n");
         for app in &summary.apps {
             let pub_str = app.publisher.as_deref().unwrap_or("");
@@ -691,7 +705,12 @@ impl Storage {
         range: &TimeRange,
         network_filter: Option<&str>,
     ) -> Result<String> {
-        let summary = self.query_usage(range, NetworkScope::All, TrafficDirection::Both, network_filter)?;
+        let summary = self.query_usage(
+            range,
+            NetworkScope::All,
+            TrafficDirection::Both,
+            network_filter,
+        )?;
         Ok(serde_json::to_string_pretty(&summary)?)
     }
 }
@@ -799,8 +818,12 @@ mod tests {
         assert_eq!(long_graph.resolution, TimeResolution::Hour);
         assert_eq!(long_graph.total_in, 192_400);
 
-        let wan_only =
-            store.query_usage(&short_range, NetworkScope::Wan, TrafficDirection::Both, None)?;
+        let wan_only = store.query_usage(
+            &short_range,
+            NetworkScope::Wan,
+            TrafficDirection::Both,
+            None,
+        )?;
         assert_eq!(wan_only.total_in, 190_000);
         assert_eq!(wan_only.lan_in, 2_400);
         assert_eq!(wan_only.apps.len(), 2);
@@ -905,7 +928,8 @@ mod tests {
         )?;
         assert_eq!(hotspot_usage.total_in, 500_000);
 
-        let all_usage = store.query_usage(&range, NetworkScope::All, TrafficDirection::Both, None)?;
+        let all_usage =
+            store.query_usage(&range, NetworkScope::All, TrafficDirection::Both, None)?;
         assert_eq!(all_usage.total_in, 850_000);
 
         let nets = store.list_networks(hotspot)?;
@@ -965,7 +989,10 @@ mod tests {
             enabled: true,
         })?;
         let status = store.get_quota_status(Utc::now().timestamp())?;
-        assert_eq!(status.quota.as_ref().map(|q| q.limit_bytes), Some(1_000_000));
+        assert_eq!(
+            status.quota.as_ref().map(|q| q.limit_bytes),
+            Some(1_000_000)
+        );
         Ok(())
     }
 }

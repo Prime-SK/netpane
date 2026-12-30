@@ -17,7 +17,10 @@ pub async fn run_pipe_server(engine: Arc<NetpaneEngine>) -> anyhow::Result<()> {
     use netpane_platform_windows::pipe::create_ipc_named_pipe;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    tracing::info!(pipe = WINDOWS_IPC_PIPE, "Listening on Windows Named Pipe (DACL enabled)");
+    tracing::info!(
+        pipe = WINDOWS_IPC_PIPE,
+        "Listening on Windows Named Pipe (DACL enabled)"
+    );
 
     let mut server = create_ipc_named_pipe(WINDOWS_IPC_PIPE, true)?;
 
@@ -74,8 +77,8 @@ pub async fn run_pipe_server(_engine: Arc<NetpaneEngine>) -> anyhow::Result<()> 
 /// Returns `None` if no external daemon is listening on the pipe.
 #[cfg(windows)]
 pub async fn try_pipe_request(req: &IpcRequest) -> Option<IpcResponse> {
-    use std::time::Duration;
     use netpane_core_model::ipc::WINDOWS_IPC_PIPE;
+    use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::windows::named_pipe::ClientOptions;
 

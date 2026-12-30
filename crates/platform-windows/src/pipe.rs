@@ -44,7 +44,10 @@ pub fn create_ipc_named_pipe(
         let result = ServerOptions::new()
             .first_pipe_instance(first_instance)
             .reject_remote_clients(true)
-            .create_with_security_attributes_raw(pipe_name, (&mut sa as *mut SECURITY_ATTRIBUTES).cast::<c_void>());
+            .create_with_security_attributes_raw(
+                pipe_name,
+                (&mut sa as *mut SECURITY_ATTRIBUTES).cast::<c_void>(),
+            );
 
         if !sd.0.is_null() {
             let _ = LocalFree(Some(HLOCAL(sd.0)));

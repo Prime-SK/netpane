@@ -1,15 +1,19 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   AppWindow,
   Bell,
+  BellOff,
   ChevronDown,
   EyeOff,
   Flame,
   LayoutGrid,
+  LogOut,
+  Minimize2,
   Minus,
   Moon,
   Network,
+  PictureInPicture2,
   PieChart,
   Square,
   Sun,
@@ -17,30 +21,47 @@ import {
   X,
 } from "lucide-react";
 import {
+  AlertRecord,
   AppUsageRow,
+  clearAlertsApi,
   clearHistoryApi,
+  createFirewallProfileApi,
   DaemonStatus,
   ExportFormat,
   exportUsageApi,
   fetchAlerts,
   fetchDaemonStatus,
+  fetchFirewallState,
   fetchGraphSnapshot,
+  fetchQuotaStatus,
   fetchUsageSummary,
+  FirewallAction,
+  FirewallMode,
+  FirewallSnapshot,
   GraphSnapshot,
+  hideMainWindowApi,
   isTauriRuntime,
   markAlertsReadApi,
   NetworkScope,
+  quitAppApi,
+  QuotaStatus,
+  saveQuotaApi,
+  setAlertsSnoozedApi,
+  setAppFirewallRuleApi,
+  setFirewallEnabledApi,
+  setFirewallModeApi,
   setIncognitoApi,
+  setMinimizeToTrayApi,
+  switchFirewallProfileApi,
+  toggleMiniGraphApi,
   TrafficDirection,
+  UsageQuota,
   UsageSummary,
 } from "./api/netpaneApi";
 import {
-  AlertItem,
-  AppEntry,
   createInitialSeries,
   formatBytes,
   GraphSample,
-  PREVIEW_ALERTS,
   PREVIEW_APPS,
   PREVIEW_HOSTS,
   PREVIEW_LAN_DEVICES,
@@ -49,7 +70,11 @@ import {
 import { TrafficCanvas } from "./components/TrafficCanvas";
 import { TimeScrubber } from "./components/TimeScrubber";
 import { UsageView } from "./components/UsageView";
-import { AlertsView, FirewallView, ThingsView } from "./components/StubTabs";
+import { FirewallView } from "./components/FirewallView";
+import { AlertsView } from "./components/AlertsView";
+import { AlertToastStack } from "./components/AlertToastStack";
+import { QuotaModal } from "./components/QuotaModal";
+import { ThingsView } from "./components/StubTabs";
 
 type MainTab = "graph" | "usage" | "things" | "firewall" | "alerts";
 type SubFilter = "all" | "apps" | "traffic" | "publishers";
@@ -64,7 +89,6 @@ const WINDOW_SECONDS: Record<TimeWindow, number> = {
   all_time: 365 * 86_400,
 };
 
-/** Fixed epoch-aligned bucket widths so waveforms keep exact peak shape as they glide smoothly left. */
 const BUCKET_SECONDS: Record<TimeWindow, number> = {
   "5m": 2,
   "3h": 60,
@@ -83,14 +107,10 @@ async function invokeWindowAction(action: "minimize" | "maximize" | "close" | "d
     if (action === "close") await win.close();
     if (action === "drag") await win.startDragging();
   } catch {
-    // Running inside standard browser preview (npm run dev)
+    // Browser preview
   }
 }
 
-/**
- * Aligns sparse SQLite points onto fixed epoch-aligned buckets (with a small buffer on both
- * edges) so 60 FPS continuous leftward scrolling never reshapes or jumps existing peaks.
- */
 function buildEpochAlignedSeries(
   points: { ts: number; bytes_in: number; bytes_out: number }[],
   startTs: number,
@@ -116,7 +136,6 @@ function buildEpochAlignedSeries(
     }
   }
 
-  // Convert bucket totals to per-second rates when stepSecs > 1 so Y-axis scale stays accurate
   if (stepSecs > 1) {
     for (const s of out) {
       s.bytesIn = Math.round(s.bytesIn / stepSecs);
@@ -136,6 +155,45 @@ function triggerDownload(filename: string, content: string, mime: string) {
   URL.revokeObjectURL(url);
 }
 
+const FALLBACK_FIREWALL: FirewallSnapshot = {
+  enabled: true,
+  wfp_enforced: false,
+  active_profile_id: 1,
+  mode: "click_to_block",
+  profiles: [
+    { id: 1, name: "Home", mode: "click_to_block", is_active: true },
+    { id: 2, name: "Public Wi-Fi", mode: "click_to_block", is_active: false },
+    { id: 3, name: "Work", mode: "click_to_block", is_active: false },
+  ],
+  apps: PREVIEW_APPS.map((a) => ({
+    app_id: a.id,
+    exe_path: a.name,
+    display_name: a.name,
+    publisher: a.publisher,
+    signature_status: a.verified ? "verified" : "unsigned",
+    icon_data_url: null,
+    is_blocked: a.blocked,
+    is_active: true,
+    bytes_in: a.bytesIn,
+    bytes_out: a.bytesOut,
+    recent_hosts: ["api.github.com", "storage.googleapis.com"],
+  })),
+};
+
+const FALLBACK_ALERTS: AlertRecord[] = [
+  {
+    id: 1,
+    created_at: new Date().toISOString(),
+    severity: "info",
+    kind: "first_network_access",
+    title: "Brave Browser initiated its first network connection to api.github.com",
+    detail: "Executable: C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe",
+    app_id: 1,
+    host_id: null,
+    is_read: false,
+  },
+];
+
 export function App() {
   const inTauri = isTauriRuntime();
 
@@ -146,6 +204,9 @@ export function App() {
   const [theme, setTheme] = useState<"dark" | "light">("dark");
   const [menuOpen, setMenuOpen] = useState(false);
   const [incognito, setIncognito] = useState(false);
+  const [alertsSnoozed, setAlertsSnoozed] = useState(false);
+  const [minimizeToTray, setMinimizeToTray] = useState(false);
+  const [quotaModalOpen, setQuotaModalOpen] = useState(false);
   const [paused, setPaused] = useState(false);
 
   const [selectedAppId, setSelectedAppId] = useState<number | null>(null);
@@ -158,14 +219,15 @@ export function App() {
   const [daemonStatus, setDaemonStatus] = useState<DaemonStatus | null>(null);
   const [graphSnap, setGraphSnap] = useState<GraphSnapshot | null>(null);
   const [usageSnap, setUsageSnap] = useState<UsageSummary | null>(null);
+  const [firewallSnap, setFirewallSnap] = useState<FirewallSnapshot>(FALLBACK_FIREWALL);
+  const [quotaStatus, setQuotaStatus] = useState<QuotaStatus | null>(null);
+  const [alerts, setAlerts] = useState<AlertRecord[]>(inTauri ? [] : FALLBACK_ALERTS);
+  const [toasts, setToasts] = useState<AlertRecord[]>([]);
+  const seenAlertIdsRef = useRef<Set<number>>(new Set());
+  const alertsInitializedRef = useRef(false);
 
   const [previewSamples, setPreviewSamples] = useState<GraphSample[]>(() =>
     createInitialSeries(110),
-  );
-  const [previewApps, setPreviewApps] = useState<AppEntry[]>(PREVIEW_APPS);
-  const [alerts, setAlerts] = useState<AlertItem[]>(PREVIEW_ALERTS);
-  const [fwMode, setFwMode] = useState<"click_to_block" | "ask_to_connect" | "lockdown">(
-    "click_to_block",
   );
 
   useEffect(() => {
@@ -178,7 +240,77 @@ export function App() {
     return { startTs, endTs };
   }, [timeWindow]);
 
-  // Live backend polling loop (Tauri) OR browser preview tick
+  const refreshBackend = useCallback(async () => {
+    if (!inTauri) return;
+    const { startTs, endTs } = computeBaseRange();
+    const span = endTs - startTs;
+    const queryStart = Math.round(startTs + scrubRange[0] * span);
+    const queryEnd = Math.round(startTs + scrubRange[1] * span);
+
+    try {
+      const [status, graph, usage, fw, dbAlerts, qStatus] = await Promise.all([
+        fetchDaemonStatus(),
+        fetchGraphSnapshot({
+          startTs,
+          endTs,
+          appId: selectedAppId,
+          protocol: selectedProtocol,
+          publisher: selectedPublisher,
+        }),
+        fetchUsageSummary({
+          startTs: queryStart,
+          endTs: queryEnd,
+          scope: usageScope,
+          direction: usageDirection,
+        }),
+        fetchFirewallState(),
+        fetchAlerts(200),
+        fetchQuotaStatus(),
+      ]);
+
+      if (status) {
+        setDaemonStatus(status);
+        setIncognito(status.incognito_enabled);
+        setAlertsSnoozed(status.alerts_snoozed);
+      }
+      if (graph) setGraphSnap(graph);
+      if (usage) setUsageSnap(usage);
+      if (fw) setFirewallSnap(fw);
+      if (qStatus) setQuotaStatus(qStatus);
+
+      if (dbAlerts) {
+        setAlerts(dbAlerts);
+        if (!alertsInitializedRef.current) {
+          for (const a of dbAlerts) seenAlertIdsRef.current.add(a.id);
+          alertsInitializedRef.current = true;
+        } else {
+          const fresh = dbAlerts.filter((a) => !seenAlertIdsRef.current.has(a.id));
+          for (const a of fresh) seenAlertIdsRef.current.add(a.id);
+          if (fresh.length > 0 && !(status?.alerts_snoozed ?? alertsSnoozed)) {
+            setToasts((prev) => [...fresh.slice(0, 2), ...prev].slice(0, 3));
+            for (const f of fresh.slice(0, 2)) {
+              window.setTimeout(() => {
+                setToasts((prev) => prev.filter((t) => t.id !== f.id));
+              }, 6000);
+            }
+          }
+        }
+      }
+    } catch {
+      // Retain last good snapshot on transient IPC timeout
+    }
+  }, [
+    inTauri,
+    computeBaseRange,
+    scrubRange,
+    selectedAppId,
+    selectedProtocol,
+    selectedPublisher,
+    usageScope,
+    usageDirection,
+    alertsSnoozed,
+  ]);
+
   useEffect(() => {
     if (!inTauri) {
       if (paused) return;
@@ -200,81 +332,14 @@ export function App() {
       return () => window.clearInterval(id);
     }
 
-    let cancelled = false;
+    void refreshBackend();
+    if (paused) return;
 
-    const refresh = async () => {
-      const { startTs, endTs } = computeBaseRange();
-      const span = endTs - startTs;
-      const queryStart = Math.round(startTs + scrubRange[0] * span);
-      const queryEnd = Math.round(startTs + scrubRange[1] * span);
-
-      try {
-        const [status, graph, usage, dbAlerts] = await Promise.all([
-          fetchDaemonStatus(),
-          fetchGraphSnapshot({
-            startTs,
-            endTs,
-            appId: selectedAppId,
-            protocol: selectedProtocol,
-            publisher: selectedPublisher,
-          }),
-          fetchUsageSummary({
-            startTs: queryStart,
-            endTs: queryEnd,
-            scope: usageScope,
-            direction: usageDirection,
-          }),
-          fetchAlerts(100),
-        ]);
-        if (cancelled) return;
-        if (status) {
-          setDaemonStatus(status);
-          setIncognito(status.incognito_enabled);
-        }
-        if (graph) setGraphSnap(graph);
-        if (usage) setUsageSnap(usage);
-        if (dbAlerts) {
-          setAlerts(
-            dbAlerts.map((a) => ({
-              id: a.id,
-              time: new Date(a.created_at).toLocaleTimeString([], {
-                hour: "numeric",
-                minute: "2-digit",
-              }),
-              severity: a.severity,
-              title: a.title,
-              detail: a.detail,
-              read: a.is_read,
-            })),
-          );
-        }
-      } catch {
-        // Keep last good snapshot on transient error
-      }
-    };
-
-    void refresh();
-    if (paused) return () => { cancelled = true; };
-
-    const intervalId = window.setInterval(() => {
-      void refresh();
+    const id = window.setInterval(() => {
+      void refreshBackend();
     }, 1000);
-
-    return () => {
-      cancelled = true;
-      window.clearInterval(intervalId);
-    };
-  }, [
-    inTauri,
-    paused,
-    computeBaseRange,
-    scrubRange,
-    selectedAppId,
-    selectedProtocol,
-    selectedPublisher,
-    usageScope,
-    usageDirection,
-  ]);
+    return () => window.clearInterval(id);
+  }, [inTauri, paused, refreshBackend]);
 
   const { startTs, endTs } = computeBaseRange();
   const bucketSecs = BUCKET_SECONDS[timeWindow];
@@ -306,7 +371,7 @@ export function App() {
 
   const activeApps: AppUsageRow[] = useMemo(() => {
     if (inTauri && graphSnap) return graphSnap.apps;
-    return previewApps.map((a) => ({
+    return PREVIEW_APPS.map((a) => ({
       app_id: a.id,
       exe_path: a.name,
       display_name: a.name,
@@ -316,7 +381,7 @@ export function App() {
       bytes_in: a.bytesIn,
       bytes_out: a.bytesOut,
     }));
-  }, [inTauri, graphSnap, previewApps]);
+  }, [inTauri, graphSnap]);
 
   const activeHosts = useMemo(() => {
     if (inTauri && usageSnap) return usageSnap.hosts;
@@ -346,13 +411,13 @@ export function App() {
 
   const activePublishers = useMemo(() => {
     if (inTauri && graphSnap) return graphSnap.publishers;
-    return previewApps.map((a) => ({
+    return PREVIEW_APPS.map((a) => ({
       publisher: a.publisher,
       app_count: 1,
       bytes_in: a.bytesIn,
       bytes_out: a.bytesOut,
     }));
-  }, [inTauri, graphSnap, previewApps]);
+  }, [inTauri, graphSnap]);
 
   const handleHeaderMouseDown = (e: React.MouseEvent<HTMLElement>) => {
     if (e.button !== 0) return;
@@ -372,6 +437,18 @@ export function App() {
     setIncognito(next);
     setMenuOpen(false);
     await setIncognitoApi(next);
+  };
+
+  const handleToggleSnooze = async () => {
+    const next = !alertsSnoozed;
+    setAlertsSnoozed(next);
+    await setAlertsSnoozedApi(next);
+  };
+
+  const handleToggleTrayClose = async () => {
+    const next = !minimizeToTray;
+    setMinimizeToTray(next);
+    await setMinimizeToTrayApi(next);
   };
 
   const handleClearHistory = async () => {
@@ -395,7 +472,46 @@ export function App() {
     triggerDownload(`netpane-usage.${format}`, fallback, "application/json");
   };
 
-  const unreadAlerts = alerts.filter((a) => !a.read).length;
+  const handleFirewallToggleEnabled = async (enabled: boolean) => {
+    setFirewallSnap((prev) => ({ ...prev, enabled }));
+    await setFirewallEnabledApi(enabled);
+    void refreshBackend();
+  };
+
+  const handleFirewallModeChange = async (mode: FirewallMode) => {
+    setFirewallSnap((prev) => ({ ...prev, mode }));
+    await setFirewallModeApi(mode);
+    void refreshBackend();
+  };
+
+  const handleSwitchProfile = async (profileId: number) => {
+    setFirewallSnap((prev) => ({ ...prev, active_profile_id: profileId }));
+    await switchFirewallProfileApi(profileId);
+    void refreshBackend();
+  };
+
+  const handleCreateProfile = async (name: string, mode: FirewallMode) => {
+    await createFirewallProfileApi(name, mode);
+    void refreshBackend();
+  };
+
+  const handleToggleAppRule = async (appId: number, action: FirewallAction) => {
+    setFirewallSnap((prev) => ({
+      ...prev,
+      apps: prev.apps.map((a) =>
+        a.app_id === appId ? { ...a, is_blocked: action === "block" } : a,
+      ),
+    }));
+    await setAppFirewallRuleApi(firewallSnap.active_profile_id, appId, action);
+    void refreshBackend();
+  };
+
+  const handleSaveQuota = async (quota: UsageQuota) => {
+    await saveQuotaApi(quota);
+    void refreshBackend();
+  };
+
+  const unreadAlerts = alerts.filter((a) => !a.is_read).length;
   const isZoomed = scrubRange[0] > 0.005 || scrubRange[1] < 0.995;
 
   const selectedFilterLabel = (() => {
@@ -408,6 +524,7 @@ export function App() {
   })();
 
   const statusPillLabel = (() => {
+    if (firewallSnap.enabled && firewallSnap.mode === "lockdown") return "Lockdown";
     if (incognito) return "Incognito";
     if (!inTauri) return "Browser Preview";
     if (daemonStatus?.capture_mode === "elevated_etw") return "Live ETW";
@@ -416,6 +533,7 @@ export function App() {
   })();
 
   const statusPillColor = (() => {
+    if (firewallSnap.enabled && firewallSnap.mode === "lockdown") return "#f87171";
     if (incognito) return "#facc15";
     if (daemonStatus?.capture_mode === "elevated_etw") return "#4ade80";
     if (daemonStatus?.capture_mode === "standard_fallback") return "#60a5fa";
@@ -445,24 +563,92 @@ export function App() {
               <button
                 type="button"
                 onClick={() => {
+                  setMenuOpen(false);
+                  void hideMainWindowApi();
+                }}
+              >
+                <span className="menu-left">
+                  <Minimize2 size={14} />
+                  Hide Netpane
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMenuOpen(false);
+                  void toggleMiniGraphApi();
+                }}
+              >
+                <span className="menu-left">
+                  <PictureInPicture2 size={14} color="#38bdf8" />
+                  Show Mini Viewer
+                </span>
+                <span className="menu-tag free">FREE</span>
+              </button>
+
+              <div className="menu-divider" />
+
+              <button
+                type="button"
+                onClick={() => {
                   setTheme((t) => (t === "dark" ? "light" : "dark"));
                   setMenuOpen(false);
                 }}
               >
-                <span>Theme: {theme === "dark" ? "Dark Graphite" : "Light"}</span>
-                {theme === "dark" ? <Sun size={14} /> : <Moon size={14} />}
+                <span className="menu-left">
+                  {theme === "dark" ? <Sun size={14} /> : <Moon size={14} />}
+                  Theme: {theme === "dark" ? "Dark" : "Light"}
+                </span>
+              </button>
+              <button type="button" onClick={() => void handleToggleSnooze()}>
+                <span className="menu-left">
+                  <BellOff size={14} />
+                  Snooze Alerts
+                </span>
+                <span className={`menu-tag ${alertsSnoozed ? "on" : ""}`}>
+                  {alertsSnoozed ? "ON" : "OFF"}
+                </span>
               </button>
               <button type="button" onClick={() => void handleToggleIncognito()}>
-                <span>{incognito ? "Disable Incognito" : "Incognito Mode"}</span>
-                <EyeOff size={14} color={incognito ? "#facc15" : undefined} />
+                <span className="menu-left">
+                  <EyeOff size={14} />
+                  Incognito
+                </span>
+                <span className={`menu-tag ${incognito ? "on" : ""}`}>
+                  {incognito ? "ON" : "OFF"}
+                </span>
               </button>
+              <button type="button" onClick={() => void handleToggleTrayClose()}>
+                <span className="menu-left">
+                  <Minimize2 size={14} />
+                  Close to Tray
+                </span>
+                <span className={`menu-tag ${minimizeToTray ? "on" : ""}`}>
+                  {minimizeToTray ? "ON" : "OFF"}
+                </span>
+              </button>
+
+              <div className="menu-divider" />
+
               <button type="button" onClick={() => void handleClearHistory()}>
-                <span>Clear History</span>
-                <Trash2 size={14} />
+                <span className="menu-left">
+                  <Trash2 size={14} />
+                  Clear History
+                </span>
               </button>
-              <button type="button" onClick={() => setMenuOpen(false)}>
-                <span style={{ color: "var(--text-muted)", fontSize: 11.5 }}>
-                  Netpane v{daemonStatus?.version ?? "0.1.0"} • GPL-3.0
+              <button
+                type="button"
+                onClick={() => {
+                  setMenuOpen(false);
+                  void quitAppApi();
+                }}
+              >
+                <span className="menu-left" style={{ color: "#f87171" }}>
+                  <LogOut size={14} />
+                  Exit
+                </span>
+                <span style={{ color: "var(--text-muted)", fontSize: 10.5 }}>
+                  v{daemonStatus?.version ?? "0.1.0"}
                 </span>
               </button>
             </div>
@@ -547,7 +733,7 @@ export function App() {
               style={{ color: statusPillColor }}
               title={
                 daemonStatus
-                  ? `DB: ${daemonStatus.db_path} • Mode: ${daemonStatus.capture_mode} • Pipe: ${daemonStatus.connected_via_pipe}`
+                  ? `DB: ${daemonStatus.db_path} • Mode: ${daemonStatus.capture_mode} • WFP: ${daemonStatus.wfp_enforced}`
                   : "Running in browser preview"
               }
             >
@@ -670,7 +856,13 @@ export function App() {
                           ) : (
                             <AppWindow size={14} className="app-ico-fallback" />
                           )}
-                          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          <span
+                            style={{
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                            }}
+                          >
                             {app.display_name}
                           </span>
                         </span>
@@ -691,7 +883,14 @@ export function App() {
                           setSelectedPublisher(null);
                         }}
                       >
-                        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", paddingRight: 6 }}>
+                        <span
+                          style={{
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                            paddingRight: 6,
+                          }}
+                        >
                           {proto.short_label}
                         </span>
                         <span className="num-col">{formatBytes(proto.bytes_in)}</span>
@@ -711,7 +910,14 @@ export function App() {
                           setSelectedProtocol(null);
                         }}
                       >
-                        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", paddingRight: 6 }}>
+                        <span
+                          style={{
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                            paddingRight: 6,
+                          }}
+                        >
                           {pub.publisher}
                         </span>
                         <span className="num-col">{formatBytes(pub.bytes_in)}</span>
@@ -755,9 +961,11 @@ export function App() {
             protocols={activeProtocols}
             scope={usageScope}
             direction={usageDirection}
+            quotaStatus={quotaStatus}
             onScopeChange={setUsageScope}
             onDirectionChange={setUsageDirection}
             onExport={(fmt) => void handleExport(fmt)}
+            onOpenQuota={() => setQuotaModalOpen(true)}
           />
         )}
 
@@ -777,27 +985,13 @@ export function App() {
 
         {tab === "firewall" && (
           <FirewallView
-            apps={
-              inTauri && activeApps.length > 0
-                ? activeApps.map((a) => ({
-                    id: a.app_id,
-                    name: a.display_name,
-                    publisher: a.publisher ?? "Unknown Publisher",
-                    country: a.country_code ?? "—",
-                    bytesIn: a.bytes_in,
-                    bytesOut: a.bytes_out,
-                    blocked: false,
-                    verified: Boolean(a.publisher),
-                  }))
-                : previewApps
-            }
-            mode={fwMode}
-            onModeChange={setFwMode}
-            onToggleBlock={(id) =>
-              setPreviewApps((prev) =>
-                prev.map((a) => (a.id === id ? { ...a, blocked: !a.blocked } : a)),
-              )
-            }
+            snapshot={firewallSnap}
+            liveSamples={overviewSamples}
+            onToggleEnabled={(en) => void handleFirewallToggleEnabled(en)}
+            onModeChange={(m) => void handleFirewallModeChange(m)}
+            onSwitchProfile={(id) => void handleSwitchProfile(id)}
+            onCreateProfile={(name, mode) => void handleCreateProfile(name, mode)}
+            onToggleAppRule={(appId, action) => void handleToggleAppRule(appId, action)}
           />
         )}
 
@@ -807,12 +1001,33 @@ export function App() {
           <AlertsView
             alerts={alerts}
             onMarkAllRead={() => {
-              setAlerts((prev) => prev.map((a) => ({ ...a, read: true })));
+              setAlerts((prev) => prev.map((a) => ({ ...a, is_read: true })));
               void markAlertsReadApi([]);
+            }}
+            onClearAlerts={() => {
+              setAlerts([]);
+              void clearAlertsApi();
             }}
           />
         )}
       </main>
+
+      <AlertToastStack
+        toasts={toasts}
+        onDismiss={(id) => setToasts((prev) => prev.filter((t) => t.id !== id))}
+        onOpenAlerts={() => {
+          setTab("alerts");
+          setToasts([]);
+        }}
+      />
+
+      {quotaModalOpen && (
+        <QuotaModal
+          status={quotaStatus}
+          onClose={() => setQuotaModalOpen(false)}
+          onSave={(q) => void handleSaveQuota(q)}
+        />
+      )}
     </div>
   );
 }

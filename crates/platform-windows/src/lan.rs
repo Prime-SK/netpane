@@ -47,7 +47,14 @@ pub fn scan_local_network(active_sweep: bool) -> LanScanResult {
                 .filter(|s| !s.trim().is_empty())
                 .map(|n| format!("{n} (This PC)"))
                 .or_else(|| Some("This PC".to_string()));
-            let vendor = lookup_vendor(local_mac);
+            let vendor = lookup_vendor(local_mac).or_else(|| {
+                let d = info.description.trim();
+                if d.is_empty() {
+                    None
+                } else {
+                    Some(d.to_string())
+                }
+            });
             by_mac.insert(
                 local_mac.clone(),
                 LanDevice {
@@ -151,6 +158,7 @@ struct ActiveIpv4Interface {
     local_ip: Ipv4Addr,
     prefix_len: u8,
     local_mac: Option<String>,
+    description: String,
     gateway_ip: Option<Ipv4Addr>,
 }
 
@@ -231,6 +239,12 @@ fn detect_active_ipv4_interface() -> Option<ActiveIpv4Interface> {
                     None
                 };
 
+                let description = if !a.Description.is_null() {
+                    a.Description.to_string().unwrap_or_default()
+                } else {
+                    String::new()
+                };
+
                 if let Some(ip) = local_ip {
                     let metric = a.Ipv4Metric;
                     let take = best.as_ref().is_none_or(|(m, _)| metric < *m);
@@ -242,6 +256,7 @@ fn detect_active_ipv4_interface() -> Option<ActiveIpv4Interface> {
                                 local_ip: ip,
                                 prefix_len,
                                 local_mac,
+                                description,
                                 gateway_ip,
                             },
                         ));

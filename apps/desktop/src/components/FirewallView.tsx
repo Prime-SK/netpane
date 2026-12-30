@@ -70,7 +70,26 @@ export function FirewallView({
   const [showInactive, setShowInactive] = useState(true);
   const [vtResults, setVtResults] = useState<Record<number, VirusTotalReport>>({});
   const [vtLoadingId, setVtLoadingId] = useState<number | null>(null);
+  const profileMenuRef = useRef<HTMLDivElement | null>(null);
   const stripCanvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  useEffect(() => {
+    if (!profileMenuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (profileMenuRef.current && !profileMenuRef.current.contains(e.target as Node)) {
+        setProfileMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setProfileMenuOpen(false);
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [profileMenuOpen]);
   const samplesRef = useRef(liveSamples);
   samplesRef.current = liveSamples;
   const boundsRef = useRef({ baseStartTs, baseEndTs, windowSpanSecs, bucketSecs });
@@ -356,7 +375,7 @@ export function FirewallView({
     <div className="fw-page">
       {/* Centered Firewall Profiles sub-bar */}
       <div className="fw-profile-bar">
-        <div style={{ position: "relative" }}>
+        <div ref={profileMenuRef} style={{ position: "relative" }}>
           <button
             type="button"
             className="fw-profile-trigger"

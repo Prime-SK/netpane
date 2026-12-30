@@ -9,9 +9,10 @@ use anyhow::Result;
 use chrono::Utc;
 use directories::ProjectDirs;
 use netpane_core_model::{
-    AlertEvent, AlertKind, AlertSeverity, AppUsageRow, AskDecision, CaptureMode, DaemonEvent,
-    DaemonStatus, ExportFormat, FirewallAction, FirewallMode, FirewallSnapshot, IpcRequest,
-    IpcResponse, PendingConnection, ProtocolKind, TrafficSample, TrafficTick, VirusTotalReport,
+    ActiveNetworkInfo, AlertEvent, AlertKind, AlertSeverity, AppUsageRow, AskDecision, CaptureMode,
+    DaemonEvent, DaemonStatus, ExportFormat, FirewallAction, FirewallMode, FirewallSnapshot,
+    IpcRequest, IpcResponse, PendingConnection, ProtocolKind, TrafficSample, TrafficTick,
+    VirusTotalReport,
 };
 use netpane_detector::{
     BandwidthQuotaDetector, BinaryChangeDetector, FirstAccessDetector, LanScanObservation,
@@ -73,6 +74,7 @@ pub struct NetpaneEngine {
     wfp_enforced: Arc<AtomicBool>,
     current_network_id: Arc<AtomicI64>,
     current_network_name: Arc<Mutex<Option<String>>>,
+    active_network_info: Arc<Mutex<Option<ActiveNetworkInfo>>>,
     current_network_is_wifi: Arc<AtomicBool>,
     pending_prompts: Arc<Mutex<Vec<PendingConnection>>>,
     session_allowed_paths: Arc<Mutex<HashSet<String>>>,
@@ -150,6 +152,7 @@ impl NetpaneEngine {
             wfp_enforced: Arc::new(AtomicBool::new(false)),
             current_network_id: Arc::new(AtomicI64::new(0)),
             current_network_name: Arc::new(Mutex::new(None)),
+            active_network_info: Arc::new(Mutex::new(None)),
             current_network_is_wifi: Arc::new(AtomicBool::new(false)),
             pending_prompts: Arc::new(Mutex::new(Vec::new())),
             session_allowed_paths: Arc::new(Mutex::new(HashSet::new())),
@@ -193,6 +196,9 @@ impl NetpaneEngine {
             );
             self.current_network_is_wifi
                 .store(is_wifi, Ordering::Relaxed);
+            if let Ok(mut info) = self.active_network_info.lock() {
+                *info = Some(net.details.clone());
+            }
             if let Ok(store) = self.storage.lock() {
                 if let Ok((id, effective_name)) = store.upsert_network(
                     &net.network_key,
@@ -361,6 +367,7 @@ impl NetpaneEngine {
                 .lock()
                 .ok()
                 .and_then(|n| n.clone()),
+            active_network: self.active_network_info.lock().ok().and_then(|i| i.clone()),
             db_path: self.db_path.display().to_string(),
             db_size_bytes,
             cpu_percent: hw.cpu_percent,

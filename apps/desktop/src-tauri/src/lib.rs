@@ -121,6 +121,7 @@ async fn get_daemon_status(state: State<'_, DesktopState>) -> Result<DaemonStatu
             connected_via_pipe: false,
             running_as_service: false,
             current_network_name: None,
+            active_network: None,
             db_path: default_db_path().display().to_string(),
             db_size_bytes: 0,
             cpu_percent: 0,

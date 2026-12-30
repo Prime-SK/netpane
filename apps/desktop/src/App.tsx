@@ -89,6 +89,7 @@ import { FirewallView } from "./components/FirewallView";
 import { AlertsView } from "./components/AlertsView";
 import { AlertToastStack } from "./components/AlertToastStack";
 import { AskPromptStack } from "./components/AskPromptStack";
+import { ConfirmDialog } from "./components/ConfirmDialog";
 import { QuotaModal } from "./components/QuotaModal";
 import { SettingsModal } from "./components/SettingsModal";
 import { NetworkPicker } from "./components/NetworkPicker";
@@ -263,6 +264,14 @@ export function App() {
   const [scrubRange, setScrubRange] = useState<[number, number]>([0, 1]);
   const [theme, setTheme] = useState<"dark" | "light">("dark");
   const [menuOpen, setMenuOpen] = useState(false);
+  const [isMaximized, setIsMaximized] = useState(false);
+  const [confirmAction, setConfirmAction] = useState<null | "clear_history" | "clear_alerts">(null);
+  const [actionNotice, setActionNotice] = useState<string | null>(null);
+  const [lastLanScanAt, setLastLanScanAt] = useState<number | null>(null);
+  const brandMenuRef = useRef<HTMLDivElement | null>(null);
+  const headerDragAnchorRef = useRef<{ x: number; y: number } | null>(null);
+  const lastHeaderClickRef = useRef<{ ts: number; x: number; y: number }>({ ts: 0, x: 0, y: 0 });
+  const noticeTimerRef = useRef<number | null>(null);
   const [incognito, setIncognito] = useState(false);
   const [alertsSnoozed, setAlertsSnoozed] = useState(false);
   const [minimizeToTray, setMinimizeToTray] = useState(false);
@@ -331,6 +340,92 @@ export function App() {
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
   }, [theme]);
+
+  // Keep Maximize / Restore Down button icon in sync with actual Windows window state
+  useEffect(() => {
+    if (!inTauri) return;
+    let unlisten: (() => void) | undefined;
+    let active = true;
+
+    void (async () => {
+      try {
+        const { getCurrentWindow } = await import("@tauri-apps/api/window");
+        const win = getCurrentWindow();
+        const initial = await win.isMaximized();
+        if (active) setIsMaximized(initial);
+        unlisten = await win.onResized(async () => {
+          try {
+            const max = await win.isMaximized();
+            if (active) setIsMaximized(max);
+          } catch {
+            // Ignore resize check errors
+          }
+        });
+      } catch {
+        // Browser preview
+      }
+    })();
+
+    return () => {
+      active = false;
+      if (unlisten) unlisten();
+    };
+  }, [inTauri]);
+
+  // Close the Netpane brand menu on outside click or Escape key
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (brandMenuRef.current && !brandMenuRef.current.contains(e.target as Node)) {
+        setMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMenuOpen(false);
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [menuOpen]);
+
+  // 4px drag threshold so single-click-and-drag moves the window without ever swallowing double-clicks
+  useEffect(() => {
+    const onMouseMove = (e: MouseEvent) => {
+      const anchor = headerDragAnchorRef.current;
+      if (!anchor) return;
+      if ((e.buttons & 1) === 0) {
+        headerDragAnchorRef.current = null;
+        return;
+      }
+      if (Math.hypot(e.clientX - anchor.x, e.clientY - anchor.y) >= 4) {
+        headerDragAnchorRef.current = null;
+        void invokeWindowAction("drag");
+      }
+    };
+    const onMouseUp = () => {
+      headerDragAnchorRef.current = null;
+    };
+    window.addEventListener("mousemove", onMouseMove);
+    window.addEventListener("mouseup", onMouseUp);
+    return () => {
+      window.removeEventListener("mousemove", onMouseMove);
+      window.removeEventListener("mouseup", onMouseUp);
+    };
+  }, []);
+
+  const flashNotice = useCallback((text: string) => {
+    setActionNotice(text);
+    if (noticeTimerRef.current !== null) {
+      window.clearTimeout(noticeTimerRef.current);
+    }
+    noticeTimerRef.current = window.setTimeout(() => {
+      setActionNotice(null);
+      noticeTimerRef.current = null;
+    }, 2600);
+  }, []);
 
   const computeBaseRange = useCallback(() => {
     const endTs = Math.floor(Date.now() / 1000);
@@ -530,13 +625,23 @@ export function App() {
     if (e.button !== 0) return;
     const target = e.target as HTMLElement;
     if (target.closest("button, .brand-menu, select, input, a")) return;
-    void invokeWindowAction("drag");
-  };
 
-  const handleHeaderDoubleClick = (e: React.MouseEvent<HTMLElement>) => {
-    const target = e.target as HTMLElement;
-    if (target.closest("button, .brand-menu, select, input, a")) return;
-    void invokeWindowAction("maximize");
+    const now = Date.now();
+    const prev = lastHeaderClickRef.current;
+    const isDouble =
+      e.detail >= 2 ||
+      (now - prev.ts < 360 && Math.hypot(e.clientX - prev.x, e.clientY - prev.y) < 10);
+
+    if (isDouble) {
+      lastHeaderClickRef.current = { ts: 0, x: 0, y: 0 };
+      headerDragAnchorRef.current = null;
+      e.preventDefault();
+      void invokeWindowAction("maximize");
+      return;
+    }
+
+    lastHeaderClickRef.current = { ts: now, x: e.clientX, y: e.clientY };
+    headerDragAnchorRef.current = { x: e.clientX, y: e.clientY };
   };
 
   const handleToggleIncognito = async () => {
@@ -588,13 +693,24 @@ export function App() {
   const handleVacuumDb = async () => {
     await vacuumDatabaseApi();
     await refreshBackend();
+    flashNotice("Database compacted");
   };
 
-  const handleClearHistory = async () => {
+  const executeClearHistory = async () => {
+    setConfirmAction(null);
     setMenuOpen(false);
+    setSettingsModalOpen(false);
     await clearHistoryApi();
     setGraphSnap(null);
     setUsageSnap(null);
+    flashNotice("Traffic history cleared");
+  };
+
+  const executeClearAlerts = async () => {
+    setConfirmAction(null);
+    setAlerts([]);
+    await clearAlertsApi();
+    flashNotice("Security alerts cleared");
   };
 
   const handleExport = async (format: ExportFormat) => {
@@ -603,16 +719,19 @@ export function App() {
     const suffix = selectedNetwork
       ? `-${selectedNetwork.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`
       : "";
+    const filename = `netpane-usage${suffix}.${format}`;
     if (data !== null) {
       triggerDownload(
-        `netpane-usage${suffix}.${format}`,
+        filename,
         data,
         format === "csv" ? "text/csv;charset=utf-8" : "application/json",
       );
+      flashNotice(`Exported ${filename}`);
       return;
     }
     const fallback = JSON.stringify({ apps: activeApps, hosts: activeHosts }, null, 2);
-    triggerDownload(`netpane-usage${suffix}.${format}`, fallback, "application/json");
+    triggerDownload(filename, fallback, "application/json");
+    flashNotice(`Exported ${filename}`);
   };
 
   const handleSetNetworkGroup = async (networkId: number, groupName: string | null) => {
@@ -678,6 +797,8 @@ export function App() {
     try {
       const fresh = await scanLanNowApi();
       if (fresh) setLanDevices(fresh);
+      setLastLanScanAt(Date.now());
+      flashNotice(`Network scan complete (${fresh ? fresh.filter((d) => d.is_online).length : lanDevices.length} active)`);
     } finally {
       setScanningLan(false);
     }
@@ -741,9 +862,8 @@ export function App() {
       <header
         className="topbar"
         onMouseDown={handleHeaderMouseDown}
-        onDoubleClick={handleHeaderDoubleClick}
       >
-        <div className="topbar-left">
+        <div className="topbar-left" ref={brandMenuRef}>
           <button
             type="button"
             className="brand-btn"
@@ -838,10 +958,16 @@ export function App() {
                   Settings
                 </span>
               </button>
-              <button type="button" onClick={() => void handleClearHistory()}>
+              <button
+                type="button"
+                onClick={() => {
+                  setMenuOpen(false);
+                  setConfirmAction("clear_history");
+                }}
+              >
                 <span className="menu-left">
                   <Trash2 size={14} />
-                  Clear History
+                  Clear History...
                 </span>
               </button>
               <button
@@ -913,6 +1039,7 @@ export function App() {
               type="button"
               className="win-btn"
               aria-label="Minimize"
+              title="Minimize"
               onClick={() => void invokeWindowAction("minimize")}
             >
               <Minus size={14} />
@@ -920,15 +1047,32 @@ export function App() {
             <button
               type="button"
               className="win-btn"
-              aria-label="Maximize"
+              aria-label={isMaximized ? "Restore Down" : "Maximize"}
+              title={isMaximized ? "Restore Down" : "Maximize"}
               onClick={() => void invokeWindowAction("maximize")}
             >
-              <Square size={11} />
+              {isMaximized ? (
+                <svg
+                  width="11"
+                  height="11"
+                  viewBox="0 0 11 11"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.2"
+                  aria-hidden="true"
+                >
+                  <path d="M3 3V1.5H9.5V8H8" />
+                  <rect x="1.5" y="3" width="6.5" height="6.5" />
+                </svg>
+              ) : (
+                <Square size={11} />
+              )}
             </button>
             <button
               type="button"
               className="win-btn close"
               aria-label="Close"
+              title={minimizeToTray ? "Hide to System Tray" : "Close"}
               onClick={() => void invokeWindowAction("close")}
             >
               <X size={14} />
@@ -1245,7 +1389,9 @@ export function App() {
           <ThingsView
             devices={lanDevices}
             currentNetworkName={daemonStatus?.current_network_name ?? null}
+            activeNetwork={daemonStatus?.active_network ?? null}
             scanning={scanningLan}
+            lastScannedAt={lastLanScanAt}
             onScanNow={() => void handleScanLanNow()}
             onUpdateDevice={handleUpdateLanDevice}
           />
@@ -1257,11 +1403,9 @@ export function App() {
             onMarkAllRead={() => {
               setAlerts((prev) => prev.map((a) => ({ ...a, is_read: true })));
               void markAlertsReadApi([]);
+              flashNotice("All alerts marked as read");
             }}
-            onClearAlerts={() => {
-              setAlerts([]);
-              void clearAlertsApi();
-            }}
+            onClearAlerts={() => setConfirmAction("clear_alerts")}
           />
         )}
       </main>
@@ -1307,8 +1451,34 @@ export function App() {
           onToggleThreatGuard={() => void handleToggleThreatGuard()}
           onSaveVtApiKey={handleSaveVtApiKey}
           onVacuumDb={handleVacuumDb}
-          onClearHistory={handleClearHistory}
+          onClearHistory={async () => setConfirmAction("clear_history")}
         />
+      )}
+
+      {confirmAction === "clear_history" && (
+        <ConfirmDialog
+          title="Clear all traffic history?"
+          description="This permanently deletes all recorded bandwidth graphs, usage totals, and per-network history. Your Firewall rules, custom network group names, and Settings will stay safe. This action cannot be undone."
+          confirmLabel="Clear History"
+          onConfirm={() => void executeClearHistory()}
+          onCancel={() => setConfirmAction(null)}
+        />
+      )}
+
+      {confirmAction === "clear_alerts" && (
+        <ConfirmDialog
+          title="Clear all security alerts?"
+          description="This permanently removes all saved notifications from your Alerts log. This action cannot be undone."
+          confirmLabel="Clear Alerts"
+          onConfirm={() => void executeClearAlerts()}
+          onCancel={() => setConfirmAction(null)}
+        />
+      )}
+
+      {actionNotice && (
+        <div className="action-notice" role="status" aria-live="polite">
+          {actionNotice}
+        </div>
       )}
     </div>
   );

@@ -35,6 +35,7 @@ interface FirewallViewProps {
   baseStartTs: number;
   baseEndTs: number;
   paused: boolean;
+  pausedAtSecs: number | null;
   vtApiKey: string;
   onToggleEnabled: (enabled: boolean) => void;
   onModeChange: (mode: FirewallMode) => void;
@@ -53,6 +54,7 @@ export function FirewallView({
   baseStartTs,
   baseEndTs,
   paused,
+  pausedAtSecs,
   vtApiKey,
   onToggleEnabled,
   onModeChange,
@@ -92,111 +94,120 @@ export function FirewallView({
   }, [profileMenuOpen]);
   const samplesRef = useRef(liveSamples);
   samplesRef.current = liveSamples;
-  const boundsRef = useRef({ baseStartTs, baseEndTs, windowSpanSecs, bucketSecs });
-  boundsRef.current = { baseStartTs, baseEndTs, windowSpanSecs, bucketSecs };
+  const boundsRef = useRef({ baseStartTs, baseEndTs, windowSpanSecs, bucketSecs, pausedAtSecs });
+  boundsRef.current = { baseStartTs, baseEndTs, windowSpanSecs, bucketSecs, pausedAtSecs };
   const smoothPeakRef = useRef(50_000);
 
   const activeProfile =
     snapshot.profiles.find((p) => p.id === snapshot.active_profile_id) ?? snapshot.profiles[0];
 
-  // Smooth 60 FPS background traffic wave synchronized with the main Graph timeline
+  const drawStripRef = useRef<(liveMode: boolean) => void>(() => {});
+  drawStripRef.current = (liveMode: boolean) => {
+    const canvas = stripCanvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    const dpr = window.devicePixelRatio || 1;
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0) return;
+
+    const targetW = Math.round(rect.width * dpr);
+    const targetH = Math.round(rect.height * dpr);
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, rect.width, rect.height);
+
+    const pts = samplesRef.current;
+    if (pts.length < 2) return;
+
+    const {
+      baseStartTs: staticStart,
+      baseEndTs: staticEnd,
+      windowSpanSecs: spanSecs,
+      bucketSecs: stepSecs,
+      pausedAtSecs: frozenAt,
+    } = boundsRef.current;
+
+    const { leftTs, rightTs } = computeTimelineBounds(
+      staticStart,
+      staticEnd,
+      spanSecs,
+      stepSecs,
+      liveMode,
+      frozenAt,
+    );
+    const visibleSpan = Math.max(1, rightTs - leftTs);
+    const xForTs = (ts: number) => ((ts - leftTs) / visibleSpan) * rect.width;
+
+    const desiredPeak = Math.max(
+      16_384,
+      ...pts.map((s) => Math.max(s.bytesIn, s.bytesOut) * 1.25),
+    );
+    if (liveMode) {
+      smoothPeakRef.current += (desiredPeak - smoothPeakRef.current) * 0.12;
+    } else {
+      smoothPeakRef.current = desiredPeak;
+    }
+    const peak = Math.max(16_384, smoothPeakRef.current);
+
+    drawSmoothTrafficWave(
+      ctx,
+      pts,
+      (s) => s.bytesIn,
+      xForTs,
+      rect.width,
+      8,
+      rect.height,
+      peak,
+      "rgba(240, 196, 25, 0.55)",
+      "rgba(180, 130, 16, 0.14)",
+      "rgba(250, 204, 21, 0.65)",
+      1.1,
+    );
+    drawSmoothTrafficWave(
+      ctx,
+      pts,
+      (s) => s.bytesOut,
+      xForTs,
+      rect.width,
+      8,
+      rect.height,
+      peak,
+      "rgba(225, 38, 92, 0.52)",
+      "rgba(185, 35, 72, 0.14)",
+      "rgba(244, 63, 94, 0.6)",
+      1.1,
+    );
+  };
+
+  // Single uninterrupted 60 FPS loop while live (never torn down on 1-second data polls)
   useEffect(() => {
-    const drawStrip = (liveMode: boolean) => {
-      const canvas = stripCanvasRef.current;
-      if (!canvas) return;
-      const ctx = canvas.getContext("2d");
-      if (!ctx) return;
-
-      const dpr = window.devicePixelRatio || 1;
-      const rect = canvas.getBoundingClientRect();
-      if (rect.width === 0 || rect.height === 0) return;
-
-      const targetW = Math.round(rect.width * dpr);
-      const targetH = Math.round(rect.height * dpr);
-      if (canvas.width !== targetW || canvas.height !== targetH) {
-        canvas.width = targetW;
-        canvas.height = targetH;
-      }
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      ctx.clearRect(0, 0, rect.width, rect.height);
-
-      const pts = samplesRef.current;
-      if (pts.length < 2) return;
-
-      const {
-        baseStartTs: staticStart,
-        baseEndTs: staticEnd,
-        windowSpanSecs: spanSecs,
-        bucketSecs: stepSecs,
-      } = boundsRef.current;
-
-      const { leftTs, rightTs } = computeTimelineBounds(
-        staticStart,
-        staticEnd,
-        spanSecs,
-        stepSecs,
-        liveMode,
-      );
-      const visibleSpan = Math.max(1, rightTs - leftTs);
-      const xForTs = (ts: number) => ((ts - leftTs) / visibleSpan) * rect.width;
-
-      const desiredPeak = Math.max(
-        16_384,
-        ...pts.map((s) => Math.max(s.bytesIn, s.bytesOut) * 1.25),
-      );
-      if (liveMode) {
-        smoothPeakRef.current += (desiredPeak - smoothPeakRef.current) * 0.12;
-      } else {
-        smoothPeakRef.current = desiredPeak;
-      }
-      const peak = Math.max(16_384, smoothPeakRef.current);
-
-      drawSmoothTrafficWave(
-        ctx,
-        pts,
-        (s) => s.bytesIn,
-        xForTs,
-        rect.width,
-        8,
-        rect.height,
-        peak,
-        "rgba(240, 196, 25, 0.55)",
-        "rgba(180, 130, 16, 0.14)",
-        "rgba(250, 204, 21, 0.65)",
-        1.1,
-      );
-      drawSmoothTrafficWave(
-        ctx,
-        pts,
-        (s) => s.bytesOut,
-        xForTs,
-        rect.width,
-        8,
-        rect.height,
-        peak,
-        "rgba(225, 38, 92, 0.52)",
-        "rgba(185, 35, 72, 0.14)",
-        "rgba(244, 63, 94, 0.6)",
-        1.1,
-      );
-    };
-
     const isLive = !paused && !prefersReducedMotion();
     if (!isLive) {
-      drawStrip(false);
+      drawStripRef.current(false);
       return;
     }
 
     let rafId = 0;
     const loop = () => {
       if (!document.hidden) {
-        drawStrip(true);
+        drawStripRef.current(true);
       }
       rafId = window.requestAnimationFrame(loop);
     };
     rafId = window.requestAnimationFrame(loop);
     return () => window.cancelAnimationFrame(rafId);
-  }, [paused, liveSamples, baseStartTs, baseEndTs, windowSpanSecs, bucketSecs]);
+  }, [paused]);
+
+  useEffect(() => {
+    if (paused || prefersReducedMotion()) {
+      drawStripRef.current(false);
+    }
+  }, [paused, liveSamples, baseStartTs, baseEndTs, windowSpanSecs, bucketSecs, pausedAtSecs]);
 
   const q = search.trim().toLowerCase();
   const filteredApps = snapshot.apps.filter((app) => {

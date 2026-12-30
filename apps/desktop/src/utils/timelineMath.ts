@@ -15,8 +15,9 @@ export function pickTickStep(spanSecs: number, widthPx: number, minLabelGapPx = 
 }
 
 /**
- * Shared wall-clock live bounds so the main Graph and bottom Time Machine Scrubber
- * glide leftward in exact sub-pixel lockstep at 60 FPS with zero drift or jump.
+ * Universal wall-clock timeline bounds so the main Graph, bottom Time Machine Scrubber,
+ * and Firewall header wave ALL glide leftward in exact sub-pixel lockstep at 60 FPS —
+ * whether unzoomed ([0, 1]) or zoomed into any sub-range ([startFrac, endFrac]).
  */
 export function computeTimelineBounds(
   staticStartTs: number,
@@ -24,15 +25,50 @@ export function computeTimelineBounds(
   spanSecs: number,
   bucketSecs: number,
   liveMode: boolean,
+  frozenNowSecs?: number | null,
 ): { leftTs: number; rightTs: number } {
-  if (!liveMode) {
+  const refNow = liveMode ? Date.now() / 1000 : (frozenNowSecs ?? null);
+  if (refNow === null) {
     return { leftTs: staticStartTs, rightTs: staticEndTs };
   }
-  const wallNow = Date.now() / 1000;
   const maxAllowedRight = staticEndTs + Math.max(1.5, bucketSecs);
-  const rightTs = Math.min(maxAllowedRight, wallNow - bucketSecs);
+  const rightTs = Math.min(maxAllowedRight, refNow - bucketSecs);
   const leftTs = rightTs - spanSecs;
   return { leftTs, rightTs };
+}
+
+/**
+ * Projects any normalized scrubber window `[startFrac, endFrac]` onto the live or frozen
+ * continuous overview timeline so zoomed views glide with the exact same 60 FPS fluidity
+ * instead of falling back to chunky 1-second integer jumps.
+ */
+export function computeViewportBounds(
+  staticStartTs: number,
+  staticEndTs: number,
+  spanSecs: number,
+  bucketSecs: number,
+  startFrac: number,
+  endFrac: number,
+  liveMode: boolean,
+  frozenNowSecs?: number | null,
+): { leftTs: number; rightTs: number; overviewLeftTs: number; overviewRightTs: number } {
+  const { leftTs: overviewLeftTs, rightTs: overviewRightTs } = computeTimelineBounds(
+    staticStartTs,
+    staticEndTs,
+    spanSecs,
+    bucketSecs,
+    liveMode,
+    frozenNowSecs,
+  );
+  const overviewSpan = Math.max(1, overviewRightTs - overviewLeftTs);
+  const s = Math.max(0, Math.min(1, startFrac));
+  const e = Math.max(s + 0.01, Math.min(1, endFrac));
+  return {
+    leftTs: overviewLeftTs + s * overviewSpan,
+    rightTs: overviewLeftTs + e * overviewSpan,
+    overviewLeftTs,
+    overviewRightTs,
+  };
 }
 
 /** Formats tick labels cleanly based on the visible time window span. */

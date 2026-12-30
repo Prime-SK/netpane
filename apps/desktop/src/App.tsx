@@ -286,6 +286,7 @@ export function App() {
   const [quotaModalOpen, setQuotaModalOpen] = useState(false);
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
   const [paused, setPaused] = useState(false);
+  const [pausedAtSecs, setPausedAtSecs] = useState<number | null>(null);
   const [vtApiKey, setVtApiKey] = useState<string>(() => {
     try {
       return window.localStorage.getItem("netpane_vt_api_key") ?? "";
@@ -559,17 +560,20 @@ export function App() {
     return previewSamples;
   }, [inTauri, graphSnap, previewSamples, bucketSecs]);
 
-  const viewStartTs = useMemo(() => {
-    const baseStart = inTauri && graphSnap ? graphSnap.range.start_ts : startTs;
-    const baseEnd = inTauri && graphSnap ? graphSnap.range.end_ts : endTs;
-    return baseStart + scrubRange[0] * (baseEnd - baseStart);
-  }, [inTauri, graphSnap, startTs, endTs, scrubRange]);
+  const baseStartTs = inTauri && graphSnap ? graphSnap.range.start_ts : startTs;
+  const baseEndTs = inTauri && graphSnap ? graphSnap.range.end_ts : endTs;
 
-  const viewEndTs = useMemo(() => {
-    const baseStart = inTauri && graphSnap ? graphSnap.range.start_ts : startTs;
-    const baseEnd = inTauri && graphSnap ? graphSnap.range.end_ts : endTs;
-    return baseStart + scrubRange[1] * (baseEnd - baseStart);
-  }, [inTauri, graphSnap, startTs, endTs, scrubRange]);
+  const handleTogglePause = useCallback(() => {
+    setPaused((prev) => {
+      const next = !prev;
+      setPausedAtSecs(next ? Date.now() / 1000 : null);
+      return next;
+    });
+  }, []);
+
+  const handleScrubChange = useCallback((s: number, e: number) => {
+    setScrubRange([s, e]);
+  }, []);
 
   const activeApps: AppUsageRow[] = useMemo(() => {
     if (inTauri && graphSnap) return graphSnap.apps;
@@ -1306,10 +1310,13 @@ export function App() {
               samples={overviewSamples}
               bucketSecs={bucketSecs}
               windowSpanSecs={windowSpanSecs}
-              viewStartTs={viewStartTs}
-              viewEndTs={viewEndTs}
+              baseStartTs={baseStartTs}
+              baseEndTs={baseEndTs}
+              startFrac={scrubRange[0]}
+              endFrac={scrubRange[1]}
               paused={paused}
-              onTogglePause={() => setPaused((p) => !p)}
+              pausedAtSecs={pausedAtSecs}
+              onTogglePause={handleTogglePause}
               selectedAppLabel={selectedFilterLabel}
               topHostLabel={
                 activeHosts[0]
@@ -1356,12 +1363,13 @@ export function App() {
             samples={overviewSamples}
             bucketSecs={bucketSecs}
             windowSpanSecs={windowSpanSecs}
-            baseStartTs={inTauri && graphSnap ? graphSnap.range.start_ts : startTs}
-            baseEndTs={inTauri && graphSnap ? graphSnap.range.end_ts : endTs}
+            baseStartTs={baseStartTs}
+            baseEndTs={baseEndTs}
             paused={paused}
+            pausedAtSecs={pausedAtSecs}
             startFrac={scrubRange[0]}
             endFrac={scrubRange[1]}
-            onWindowChange={(s, e) => setScrubRange([s, e])}
+            onWindowChange={handleScrubChange}
           />
         )}
 
@@ -1371,9 +1379,10 @@ export function App() {
             liveSamples={overviewSamples}
             bucketSecs={bucketSecs}
             windowSpanSecs={windowSpanSecs}
-            baseStartTs={inTauri && graphSnap ? graphSnap.range.start_ts : startTs}
-            baseEndTs={inTauri && graphSnap ? graphSnap.range.end_ts : endTs}
+            baseStartTs={baseStartTs}
+            baseEndTs={baseEndTs}
             paused={paused}
+            pausedAtSecs={pausedAtSecs}
             vtApiKey={vtApiKey}
             onToggleEnabled={(en) => void handleFirewallToggleEnabled(en)}
             onModeChange={(m) => void handleFirewallModeChange(m)}

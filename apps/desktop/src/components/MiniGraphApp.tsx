@@ -79,88 +79,101 @@ export function MiniGraphApp() {
     };
   }, [inTauri]);
 
-  useEffect(() => {
-    const draw = (liveMode: boolean) => {
-      const canvas = canvasRef.current;
-      if (!canvas) return;
-      const ctx = canvas.getContext("2d");
-      if (!ctx) return;
+  const drawFrameRef = useRef<(liveMode: boolean) => void>(() => {});
+  drawFrameRef.current = (liveMode: boolean) => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
 
-      const dpr = window.devicePixelRatio || 1;
-      const rect = canvas.getBoundingClientRect();
-      if (rect.width === 0 || rect.height === 0) return;
+    const dpr = window.devicePixelRatio || 1;
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0) return;
 
-      const tw = Math.round(rect.width * dpr);
-      const th = Math.round(rect.height * dpr);
-      if (canvas.width !== tw || canvas.height !== th) {
-        canvas.width = tw;
-        canvas.height = th;
-      }
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      ctx.clearRect(0, 0, rect.width, rect.height);
+    const tw = Math.round(rect.width * dpr);
+    const th = Math.round(rect.height * dpr);
+    if (canvas.width !== tw || canvas.height !== th) {
+      canvas.width = tw;
+      canvas.height = th;
+    }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, rect.width, rect.height);
 
-      const pts = samplesRef.current;
-      if (pts.length < 2) return;
+    const pts = samplesRef.current;
+    if (pts.length < 2) return;
 
-      const lastTs = pts[pts.length - 1].ts;
-      const { leftTs, rightTs } = computeTimelineBounds(
-        lastTs - SPAN_SECS,
-        lastTs,
-        SPAN_SECS,
-        BUCKET_SECS,
-        liveMode,
-      );
-      const span = Math.max(1, rightTs - leftTs);
-      const xForTs = (ts: number) => ((ts - leftTs) / span) * rect.width;
+    const lastTs = pts[pts.length - 1].ts;
+    const { leftTs, rightTs } = computeTimelineBounds(
+      lastTs - SPAN_SECS,
+      lastTs,
+      SPAN_SECS,
+      BUCKET_SECS,
+      liveMode,
+    );
+    const span = Math.max(1, rightTs - leftTs);
+    const xForTs = (ts: number) => ((ts - leftTs) / span) * rect.width;
 
-      const rawPeak = Math.max(
-        16_384,
-        ...pts.map((s) => Math.max(s.bytesIn, s.bytesOut) * 1.25),
-      );
+    const rawPeak = Math.max(
+      16_384,
+      ...pts.map((s) => Math.max(s.bytesIn, s.bytesOut) * 1.25),
+    );
+    if (liveMode) {
       smoothPeakRef.current += (rawPeak - smoothPeakRef.current) * 0.14;
-      const peak = Math.max(16_384, smoothPeakRef.current);
+    } else {
+      smoothPeakRef.current = rawPeak;
+    }
+    const peak = Math.max(16_384, smoothPeakRef.current);
 
-      drawSmoothTrafficWave(
-        ctx,
-        pts,
-        (s) => s.bytesIn,
-        xForTs,
-        rect.width,
-        6,
-        rect.height,
-        peak,
-        "rgba(245, 200, 20, 0.90)",
-        "rgba(165, 132, 16, 0.25)",
-        "rgba(253, 224, 71, 0.95)",
-        1.2,
-      );
-      drawSmoothTrafficWave(
-        ctx,
-        pts,
-        (s) => s.bytesOut,
-        xForTs,
-        rect.width,
-        6,
-        rect.height,
-        peak,
-        "rgba(225, 36, 98, 0.85)",
-        "rgba(218, 72, 42, 0.35)",
-        "rgba(251, 113, 133, 0.90)",
-        1.2,
-      );
-    };
+    drawSmoothTrafficWave(
+      ctx,
+      pts,
+      (s) => s.bytesIn,
+      xForTs,
+      rect.width,
+      6,
+      rect.height,
+      peak,
+      "rgba(245, 200, 20, 0.90)",
+      "rgba(165, 132, 16, 0.25)",
+      "rgba(253, 224, 71, 0.95)",
+      1.2,
+    );
+    drawSmoothTrafficWave(
+      ctx,
+      pts,
+      (s) => s.bytesOut,
+      xForTs,
+      rect.width,
+      6,
+      rect.height,
+      peak,
+      "rgba(225, 36, 98, 0.85)",
+      "rgba(218, 72, 42, 0.35)",
+      "rgba(251, 113, 133, 0.90)",
+      1.2,
+    );
+  };
 
+  // Single uninterrupted 60 FPS loop (never torn down on 1-second data polls)
+  useEffect(() => {
     if (prefersReducedMotion()) {
-      draw(false);
+      drawFrameRef.current(false);
       return;
     }
     let raf = 0;
     const loop = () => {
-      if (!document.hidden) draw(true);
+      if (!document.hidden) drawFrameRef.current(true);
       raf = window.requestAnimationFrame(loop);
     };
     raf = window.requestAnimationFrame(loop);
     return () => window.cancelAnimationFrame(raf);
+  }, []);
+
+  // Immediate redraw on sample updates when reduced motion is enabled
+  useEffect(() => {
+    if (prefersReducedMotion()) {
+      drawFrameRef.current(false);
+    }
   }, [samples]);
 
   return (

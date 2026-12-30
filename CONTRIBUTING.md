@@ -12,16 +12,15 @@ Thank you for helping make Netpane a fast, transparent, open-source network moni
 ## Local Development Workflow
 
 1. Fork the repository and create a short feature branch (`feat/...`, `fix/...`, `docs/...`).
-2. Format and lint before pushing:
+2. Format, lint, and test before pushing:
    ```powershell
    cargo fmt --all --check
    cargo clippy --workspace --all-targets -- -D warnings
    cargo test --workspace
    ```
-3. For desktop UI changes:
+3. For desktop UI changes, also verify the native GPUI release build:
    ```powershell
-   cd apps\desktop
-   npm run build
+   cargo build --release -p netpane-desktop
    ```
 4. Update `docs/architecture/MAP.md` if you add a new crate or complete a milestone, and add an entry to `docs/adr/DECISIONS.md` for major architectural changes.
 5. Open a pull request using the PR template.

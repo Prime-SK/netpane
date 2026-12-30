@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -12,11 +12,13 @@ use gpui::{
     MouseUpEvent, Pixels, Render, Window, WindowControlArea,
 };
 use netpane_core_model::{
-    CaptureMode, DaemonStatus, FirewallSnapshot, GraphSnapshot, IpcRequest, IpcResponse,
-    NetworkAdapterKind, NetworkRecord, NetworkScope, PendingConnection, ProtocolKind, QuotaPeriod,
-    QuotaStatus, TimeRange, TrafficDirection, UsageSummary, VirusTotalReport,
+    AlertEvent, CaptureMode, DaemonStatus, FirewallSnapshot, GraphSnapshot, IpcRequest,
+    IpcResponse, LanDevice, NetworkAdapterKind, NetworkRecord, NetworkScope, PendingConnection,
+    ProtocolKind, QuotaPeriod, QuotaStatus, TimeRange, TrafficDirection, UsageSummary,
+    VirusTotalReport,
 };
 
+use crate::alerts_view::AlertFilter;
 use crate::assets::Icon;
 use crate::backend::{brand_logo_image, BackendClient, IconCache};
 use crate::calendar::{default_usage_selection, today_local, UsageDateSelection};
@@ -29,6 +31,7 @@ use crate::graph_canvas::{
 };
 use crate::text_input::{InputChanged, InputSubmit, SimpleInput};
 use crate::theme::{elev_menu, AppTheme, Palette, UiFont};
+use crate::things_view::ThingsFilter;
 use crate::timeline_math::{build_epoch_aligned_series, compute_viewport_bounds, GraphSample};
 
 fn unix_now_secs() -> f64 {
@@ -194,6 +197,12 @@ pub enum OpenPopover {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfirmAction {
+    ClearHistory,
+    ClearAlerts,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ScrubberDragMode {
     Left,
     Right,
@@ -223,8 +232,9 @@ pub struct NetpaneRoot {
     pub(crate) unread_alerts: usize,
     pub(crate) status: Option<DaemonStatus>,
     pub(crate) notice: Option<String>,
-    toast: Option<(u64, String, bool)>,
+    pub(crate) toast: Option<(u64, String, bool)>,
     toast_seq: u64,
+    pub(crate) confirm_action: Option<ConfirmAction>,
 
     // Shared network picker + inline Group / Rename state
     pub(crate) selected_network: Option<String>,
@@ -287,6 +297,25 @@ pub struct NetpaneRoot {
     pub(crate) vt_api_key: String,
     pub(crate) vt_results: HashMap<i64, VirusTotalReport>,
     pub(crate) vt_loading_app: Option<i64>,
+
+    // Things LAN tab state
+    pub(crate) lan_devices: Vec<LanDevice>,
+    pub(crate) things_filter: ThingsFilter,
+    pub(crate) things_details_open: bool,
+    pub(crate) things_scanning: bool,
+    pub(crate) things_last_scanned_ts: Option<i64>,
+    pub(crate) things_editing_mac: Option<String>,
+    pub(crate) things_edit_kind: String,
+    pub(crate) things_search_input: Entity<SimpleInput>,
+    pub(crate) things_edit_name_input: Entity<SimpleInput>,
+
+    // Alerts tab + live security toast state
+    pub(crate) alerts: Vec<AlertEvent>,
+    pub(crate) alerts_filter: AlertFilter,
+    pub(crate) alerts_search_input: Entity<SimpleInput>,
+    pub(crate) seen_alert_ids: HashSet<i64>,
+    pub(crate) alerts_seeded: bool,
+    pub(crate) alert_toasts: Vec<AlertEvent>,
 }
 
 impl NetpaneRoot {
@@ -312,6 +341,12 @@ impl NetpaneRoot {
         });
         let fw_new_profile_input =
             cx.new(|cx| SimpleInput::new("New profile (e.g. Gaming)...", "", false, theme, cx));
+        let things_search_input =
+            cx.new(|cx| SimpleInput::new("Search devices...", "", false, theme, cx));
+        let things_edit_name_input =
+            cx.new(|cx| SimpleInput::new("Friendly name (e.g. My Phone)", "", false, theme, cx));
+        let alerts_search_input =
+            cx.new(|cx| SimpleInput::new("Filter alerts...", "", false, theme, cx));
 
         for inp in [&quota_name_input, &quota_limit_input, &quota_warn_input] {
             cx.subscribe(inp, |this, _, _: &InputSubmit, cx| {
@@ -321,12 +356,18 @@ impl NetpaneRoot {
             })
             .detach();
         }
-        cx.subscribe(&fw_search_input, |_, _, _: &InputChanged, cx| {
-            cx.notify();
-        })
-        .detach();
+        for search_inp in [&fw_search_input, &things_search_input, &alerts_search_input] {
+            cx.subscribe(search_inp, |_, _, _: &InputChanged, cx| {
+                cx.notify();
+            })
+            .detach();
+        }
         cx.subscribe(&fw_new_profile_input, |this, _, _: &InputSubmit, cx| {
             this.create_firewall_profile(cx);
+        })
+        .detach();
+        cx.subscribe(&things_edit_name_input, |this, _, _: &InputSubmit, cx| {
+            this.commit_edit_lan_device(cx);
         })
         .detach();
 
@@ -347,6 +388,7 @@ impl NetpaneRoot {
             notice: None,
             toast: None,
             toast_seq: 0,
+            confirm_action: None,
             selected_network: None,
             networks: Vec::new(),
             network_managing: false,
@@ -399,11 +441,27 @@ impl NetpaneRoot {
             vt_api_key: String::new(),
             vt_results: HashMap::new(),
             vt_loading_app: None,
+            lan_devices: Vec::new(),
+            things_filter: ThingsFilter::All,
+            things_details_open: true,
+            things_scanning: false,
+            things_last_scanned_ts: None,
+            things_editing_mac: None,
+            things_edit_kind: "device".to_string(),
+            things_search_input,
+            things_edit_name_input,
+            alerts: Vec::new(),
+            alerts_filter: AlertFilter::All,
+            alerts_search_input,
+            seen_alert_ids: HashSet::new(),
+            alerts_seeded: false,
+            alert_toasts: Vec::new(),
         };
 
         app.refresh_graph(cx);
         app.refresh_status_and_meta(cx);
         app.refresh_pending_prompts(cx);
+        app.refresh_alerts(cx);
         app.spawn_poll_loops(cx);
         app
     }
@@ -435,6 +493,9 @@ impl NetpaneRoot {
             &self.quota_warn_input,
             &self.fw_search_input,
             &self.fw_new_profile_input,
+            &self.things_search_input,
+            &self.things_edit_name_input,
+            &self.alerts_search_input,
         ] {
             inp.update(cx, |i, cx| i.set_theme(theme, cx));
         }
@@ -448,7 +509,8 @@ impl NetpaneRoot {
             MainTab::Graph => self.refresh_graph(cx),
             MainTab::Usage => self.refresh_usage(cx),
             MainTab::Firewall => self.refresh_firewall(cx),
-            _ => {}
+            MainTab::Things => self.refresh_things(cx),
+            MainTab::Alerts => self.refresh_alerts(cx),
         }
     }
 
@@ -485,11 +547,15 @@ impl NetpaneRoot {
         })
         .detach();
 
-        // Slow 5-second metadata poll (networks + unread alert badge count)
+        // Slow 5-second metadata poll (networks + alerts + LAN devices when on Things)
         cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(Duration::from_secs(5)).await;
             let alive = this.update(cx, |state, cx| {
                 state.refresh_status_and_meta(cx);
+                state.refresh_alerts(cx);
+                if state.active_tab == MainTab::Things {
+                    state.refresh_things(cx);
+                }
             });
             if alive.is_err() {
                 break;
@@ -706,8 +772,12 @@ impl NetpaneRoot {
 
     fn handle_key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         if ev.keystroke.key == "escape" {
-            if self.quota_modal_open {
+            if self.confirm_action.take().is_some() {
+                cx.notify();
+            } else if self.quota_modal_open {
                 self.quota_modal_open = false;
+                cx.notify();
+            } else if self.things_editing_mac.take().is_some() {
                 cx.notify();
             } else if self.open_popover.take().is_some() {
                 self.network_managing = false;
@@ -1073,7 +1143,8 @@ impl NetpaneRoot {
                         this.refresh_firewall(cx);
                         this.refresh_graph(cx);
                     }
-                    _ => {}
+                    MainTab::Things => this.refresh_things(cx),
+                    MainTab::Alerts => this.refresh_alerts(cx),
                 }
                 cx.notify();
             }))
@@ -2480,7 +2551,7 @@ impl NetpaneRoot {
                 p.text_primary,
                 cx.listener(|this, _, _, cx| {
                     this.open_popover = None;
-                    this.notice = Some("Confirm dialog arrives in Stage 6.".to_string());
+                    this.confirm_action = Some(ConfirmAction::ClearHistory);
                     cx.notify();
                 }),
             ))
@@ -2957,6 +3028,214 @@ impl NetpaneRoot {
             .into_any_element()
     }
 
+    pub(crate) fn clear_history_confirmed(&mut self, cx: &mut Context<Self>) {
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { backend.dispatch_blocking(IpcRequest::ClearHistory) })
+                .await;
+            let _ = this.update(cx, |state, cx| match res {
+                Ok(IpcResponse::Error { message }) => {
+                    state.show_toast(format!("Clear history failed: {message}"), true, cx);
+                }
+                Ok(_) => {
+                    state.graph_samples.clear();
+                    state.refresh_status_and_meta(cx);
+                    state.refresh_active_tab_data(cx);
+                    state.show_toast("Cleared all network traffic history".to_string(), false, cx);
+                }
+                Err(err) => {
+                    state.show_toast(format!("Clear history failed: {err}"), true, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn render_confirm_dialog(
+        &self,
+        p: Palette,
+        is_dark: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let action = self.confirm_action?;
+        let (title, desc, confirm_label) = match action {
+            ConfirmAction::ClearHistory => (
+                "Clear all network history?",
+                "This permanently deletes recorded traffic graphs, usage totals, and per-network history from your local database. Firewall rules and saved settings will remain untouched.",
+                "Clear History",
+            ),
+            ConfirmAction::ClearAlerts => (
+                "Clear all security alerts?",
+                "This permanently removes every recorded alert and log entry from your local database.",
+                "Clear Alerts",
+            ),
+        };
+
+        let card = div()
+            .w(px(420.0))
+            .p(px(18.0))
+            .rounded(px(12.0))
+            .bg(p.bg_header)
+            .border_1()
+            .border_color(p.border_strong)
+            .shadow(elev_menu(is_dark))
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .size(px(30.0))
+                                    .rounded(px(8.0))
+                                    .bg(rgba(0xef444426))
+                                    .border_1()
+                                    .border_color(rgba(0xef444466))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        svg()
+                                            .path(Icon::AlertTriangle.path())
+                                            .size(px(15.0))
+                                            .text_color(p.danger_text),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(14.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_primary)
+                                    .child(title),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("confirm-x")
+                            .size(px(26.0))
+                            .rounded(px(6.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(p.bg_hover))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.confirm_action = None;
+                                cx.notify();
+                            }))
+                            .child(
+                                svg()
+                                    .path(Icon::Close.path())
+                                    .size(px(12.0))
+                                    .text_color(p.text_secondary),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(p.text_secondary)
+                    .child(desc),
+            )
+            .child(
+                div()
+                    .pt(px(4.0))
+                    .flex()
+                    .flex_row()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .id("confirm-cancel")
+                            .h(px(30.0))
+                            .px(px(14.0))
+                            .rounded(px(6.0))
+                            .bg(p.bg_canvas)
+                            .border_1()
+                            .border_color(p.border_subtle)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(p.bg_hover))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.confirm_action = None;
+                                cx.notify();
+                            }))
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_primary)
+                            .child("Cancel"),
+                    )
+                    .child(
+                        div()
+                            .id("confirm-proceed")
+                            .h(px(30.0))
+                            .px(px(16.0))
+                            .rounded(px(6.0))
+                            .bg(p.badge_red)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.opacity(0.9))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.confirm_action = None;
+                                match action {
+                                    ConfirmAction::ClearHistory => {
+                                        this.clear_history_confirmed(cx);
+                                    }
+                                    ConfirmAction::ClearAlerts => {
+                                        this.clear_all_alerts_confirmed(cx);
+                                    }
+                                }
+                                cx.notify();
+                            }))
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(gpui::white())
+                            .child(confirm_label),
+                    ),
+            );
+
+        Some(
+            deferred(
+                div()
+                    .id("confirm-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .bg(rgba(0x00000084))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.confirm_action = None;
+                            cx.notify();
+                        }),
+                    )
+                    .child(card),
+            )
+            .with_priority(28)
+            .into_any_element(),
+        )
+    }
+
     fn render_scale_menu_card(
         &self,
         p: Palette,
@@ -3091,57 +3370,8 @@ impl Render for NetpaneRoot {
             MainTab::Graph => self.render_graph_tab(p, now, cx),
             MainTab::Usage => self.render_usage_tab(p, cx),
             MainTab::Firewall => self.render_firewall_tab(p, now, cx),
-            other => {
-                let stage_hint = match other {
-                    MainTab::Things => "Stage 5: Connected Network Details card & LAN device table",
-                    MainTab::Alerts => "Stage 5: Grouped security alerts timeline & calm toasts",
-                    _ => "",
-                };
-                div()
-                    .flex_1()
-                    .w_full()
-                    .bg(p.bg_app)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        div()
-                            .p(px(24.0))
-                            .rounded(px(10.0))
-                            .bg(p.bg_panel)
-                            .border_1()
-                            .border_color(p.border_subtle)
-                            .flex()
-                            .flex_col()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .text_size(px(15.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.text_primary)
-                                    .child(format!(
-                                        "{} — Pure-Rust GPUI Migration",
-                                        other.label()
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .text_color(p.text_secondary)
-                                    .child(stage_hint),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(p.text_muted)
-                                    .child(self.notice.clone().unwrap_or_else(|| {
-                                        "Switch to Graph to verify GPUI DirectWrite typography, popovers & 60 FPS waves."
-                                            .to_string()
-                                    })),
-                            ),
-                    )
-                    .into_any_element()
-            }
+            MainTab::Things => self.render_things_tab(p, cx),
+            MainTab::Alerts => self.render_alerts_tab(p, cx),
         };
 
         let mut root = div()
@@ -3170,6 +3400,14 @@ impl Render for NetpaneRoot {
 
         if let Some(ask_stack) = self.render_ask_prompts(p, self.theme.is_dark(), cx) {
             root = root.child(ask_stack);
+        }
+
+        if let Some(alert_toasts) = self.render_alert_toasts(p, self.theme.is_dark(), cx) {
+            root = root.child(alert_toasts);
+        }
+
+        if let Some(confirm_modal) = self.render_confirm_dialog(p, self.theme.is_dark(), cx) {
+            root = root.child(confirm_modal);
         }
 
         if let Some((_, ref msg, is_err)) = self.toast {

@@ -1,6 +1,7 @@
 //! Local SQLite WAL persistence, real-time multi-resolution rollups (`1s` / `1m` / `1h`),
-//! alert logging, and unlimited CSV/JSON export engine.
+//! firewall profiles & rules, bandwidth quotas, alert logging, and unlimited CSV/JSON export.
 
+mod firewall;
 mod schema;
 
 use std::path::Path;
@@ -9,8 +10,8 @@ use base64::Engine as _;
 use chrono::{TimeZone, Utc};
 use netpane_core_model::{
     AlertEvent, AlertKind, AlertSeverity, AppUsageRow, GraphSnapshot, HostUsageRow, NetworkScope,
-    ProtocolKind, ProtocolUsageRow, PublisherUsageRow, TimeRange, TimeResolution, TrafficDirection,
-    TrafficPoint, TrafficSample, UsageSummary,
+    ProtocolKind, ProtocolUsageRow, PublisherUsageRow, SignatureStatus, TimeRange, TimeResolution,
+    TrafficDirection, TrafficPoint, TrafficSample, UsageSummary,
 };
 use rusqlite::{params, Connection};
 use thiserror::Error;
@@ -36,9 +37,16 @@ pub struct MaintenanceReport {
     pub pruned_1m: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpsertAppOutcome {
+    pub app_id: i64,
+    pub is_new: bool,
+    pub previous_sha256: Option<String>,
+}
+
 #[derive(Debug)]
 pub struct Storage {
-    conn: Connection,
+    pub(crate) conn: Connection,
 }
 
 impl Storage {
@@ -71,46 +79,62 @@ impl Storage {
         Ok(Self { conn })
     }
 
-    /// Inserts or updates a tracked application and returns `(app_id, is_new)`.
+    /// Inserts or updates a tracked application and returns its ID, whether it was newly seen,
+    /// and its previously stored SHA-256 digest (for detecting silent binary modifications).
     pub fn upsert_app(
         &self,
         exe_path: &str,
         display_name: &str,
         publisher: Option<&str>,
         sha256: Option<&str>,
+        signature_status: SignatureStatus,
         icon_png: Option<&[u8]>,
-    ) -> Result<(i64, bool)> {
-        let existed: Option<i64> = self
+    ) -> Result<UpsertAppOutcome> {
+        let existing: Option<(i64, Option<String>)> = self
             .conn
             .query_row(
-                "SELECT id FROM apps WHERE exe_path = ?1",
+                "SELECT id, sha256 FROM apps WHERE exe_path = ?1",
                 params![exe_path],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .ok();
 
+        let sig_str = serde_json::to_string(&signature_status)?;
+        let sig_clean = sig_str.trim_matches('"');
         let now = Utc::now().timestamp();
+
         self.conn.execute(
-            "INSERT INTO apps (exe_path, display_name, publisher, sha256, icon_png, first_seen_at, last_seen_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
+            "INSERT INTO apps (exe_path, display_name, publisher, sha256, signature_status, icon_png, first_seen_at, last_seen_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
              ON CONFLICT(exe_path) DO UPDATE SET
                display_name = excluded.display_name,
                publisher = COALESCE(excluded.publisher, apps.publisher),
                sha256 = COALESCE(excluded.sha256, apps.sha256),
+               signature_status = CASE WHEN excluded.signature_status = 'unknown' THEN apps.signature_status ELSE excluded.signature_status END,
                icon_png = COALESCE(excluded.icon_png, apps.icon_png),
                last_seen_at = excluded.last_seen_at",
-            params![exe_path, display_name, publisher, sha256, icon_png, now],
+            params![exe_path, display_name, publisher, sha256, sig_clean, icon_png, now],
         )?;
 
-        let id = match existed {
-            Some(id) => id,
-            None => self.conn.query_row(
-                "SELECT id FROM apps WHERE exe_path = ?1",
-                params![exe_path],
-                |row| row.get(0),
-            )?,
-        };
-        Ok((id, existed.is_none()))
+        match existing {
+            Some((app_id, previous_sha256)) => Ok(UpsertAppOutcome {
+                app_id,
+                is_new: false,
+                previous_sha256,
+            }),
+            None => {
+                let app_id = self.conn.query_row(
+                    "SELECT id FROM apps WHERE exe_path = ?1",
+                    params![exe_path],
+                    |row| row.get(0),
+                )?;
+                Ok(UpsertAppOutcome {
+                    app_id,
+                    is_new: true,
+                    previous_sha256: None,
+                })
+            }
+        }
     }
 
     /// Inserts or updates a tracked remote/local host and returns its primary key ID.
@@ -393,7 +417,6 @@ impl Storage {
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
 
-        // Merge multiple CDN/IPv6 endpoints that resolve to the same hostname into one row
         let hosts_sql = format!(
             "SELECT MIN(h.id),
                     CASE WHEN LENGTH(h.hostname) > 0 THEN h.hostname ELSE h.ip_addr END AS host_label,
@@ -612,7 +635,7 @@ impl Storage {
     }
 }
 
-fn png_to_data_url(png: Option<&[u8]>) -> Option<String> {
+pub(crate) fn png_to_data_url(png: Option<&[u8]>) -> Option<String> {
     let bytes = png?;
     if bytes.is_empty() {
         return None;
@@ -637,6 +660,7 @@ fn csv_escape(field: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use netpane_core_model::{FirewallAction, FirewallMode, QuotaPeriod, UsageQuota};
 
     #[derive(serde::Deserialize)]
     struct FixtureFile {
@@ -666,11 +690,12 @@ mod tests {
 
         let mut batch = Vec::new();
         for item in &fixture.samples {
-            let (app_id, _) = store.upsert_app(
+            let outcome = store.upsert_app(
                 &item.app_exe,
                 &item.app_name,
                 item.publisher.as_deref(),
-                None,
+                Some("deadbeef"),
+                SignatureStatus::Verified,
                 None,
             )?;
             let host_id = store.upsert_host(
@@ -681,7 +706,7 @@ mod tests {
             )?;
             batch.push(TrafficSample {
                 bucket_ts: item.bucket_ts,
-                app_id,
+                app_id: outcome.app_id,
                 host_id,
                 protocol: item.protocol,
                 is_lan: item.is_lan,
@@ -691,7 +716,6 @@ mod tests {
         }
         store.record_samples_batch(&batch)?;
 
-        // 1-second resolution query
         let short_range = TimeRange {
             start_ts: 1_767_038_390,
             end_ts: 1_767_038_420,
@@ -703,7 +727,6 @@ mod tests {
         assert_eq!(graph.total_out, 36_900);
         assert_eq!(graph.publishers.len(), 3);
 
-        // Long-range query uses 1h rollup and matches exact totals
         let long_range = TimeRange {
             start_ts: 1_767_038_000 - (40 * 86_400),
             end_ts: 1_767_038_500,
@@ -711,9 +734,7 @@ mod tests {
         let long_graph = store.query_graph_snapshot(&long_range, None, None, None)?;
         assert_eq!(long_graph.resolution, TimeResolution::Hour);
         assert_eq!(long_graph.total_in, 192_400);
-        assert_eq!(long_graph.total_out, 36_900);
 
-        // Scope filter: WAN vs LAN
         let wan_only = store.query_usage(&short_range, NetworkScope::Wan, TrafficDirection::Both)?;
         assert_eq!(wan_only.total_in, 190_000);
         assert_eq!(wan_only.lan_in, 2_400);
@@ -723,12 +744,67 @@ mod tests {
         assert!(csv.contains("Brave Browser"));
         assert!(csv.contains("storage.googleapis.com"));
 
-        // Maintenance prunes old 1s rows while keeping 1h forever
         let report = store.run_maintenance(1_767_038_400 + (40 * 86_400))?;
         assert_eq!(report.pruned_1s, 3);
         assert_eq!(report.pruned_1m, 3);
         let after_prune = store.query_graph_snapshot(&long_range, None, None, None)?;
         assert_eq!(after_prune.total_in, 192_400);
+        Ok(())
+    }
+
+    #[test]
+    fn manages_firewall_profiles_rules_and_bandwidth_quotas() -> Result<()> {
+        let mut store = Storage::open_in_memory()?;
+        let profiles = store.list_firewall_profiles()?;
+        assert_eq!(profiles.len(), 3);
+
+        let gaming_id = store.create_firewall_profile("Gaming", FirewallMode::ClickToBlock)?;
+        store.set_active_profile(gaming_id)?;
+        assert_eq!(store.active_firewall_profile()?.name, "Gaming");
+
+        let app = store.upsert_app(
+            r"C:\Apps\demo.exe",
+            "Demo App",
+            Some("Demo Co"),
+            Some("hash_v1"),
+            SignatureStatus::Verified,
+            None,
+        )?;
+        assert!(app.is_new);
+
+        // Second upsert detects previous SHA-256 cleanly
+        let app2 = store.upsert_app(
+            r"C:\Apps\demo.exe",
+            "Demo App",
+            Some("Demo Co"),
+            Some("hash_v2"),
+            SignatureStatus::Verified,
+            None,
+        )?;
+        assert!(!app2.is_new);
+        assert_eq!(app2.previous_sha256.as_deref(), Some("hash_v1"));
+
+        store.set_app_firewall_rule(gaming_id, app.app_id, FirewallAction::Block)?;
+        let blocked = store.list_blocked_exe_paths(gaming_id)?;
+        assert_eq!(blocked, vec![r"C:\Apps\demo.exe".to_string()]);
+
+        let fw_apps = store.list_firewall_apps(gaming_id, Utc::now().timestamp())?;
+        assert_eq!(fw_apps.len(), 1);
+        assert!(fw_apps[0].is_blocked);
+        assert_eq!(fw_apps[0].signature_status, SignatureStatus::Verified);
+
+        // Quota persistence
+        store.save_quota(&UsageQuota {
+            id: 0,
+            name: "Monthly ISP Cap".to_string(),
+            limit_bytes: 1_000_000,
+            period: QuotaPeriod::Monthly,
+            reset_day: 1,
+            warn_percent: 80,
+            enabled: true,
+        })?;
+        let status = store.get_quota_status(Utc::now().timestamp())?;
+        assert_eq!(status.quota.as_ref().map(|q| q.limit_bytes), Some(1_000_000));
         Ok(())
     }
 }

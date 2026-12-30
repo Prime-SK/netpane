@@ -3,11 +3,11 @@ use uuid::Uuid;
 
 use crate::{
     alert::AlertEvent,
-    firewall::{FirewallAction, FirewallMode, FirewallProfile, FirewallRule},
+    firewall::{FirewallAction, FirewallMode, FirewallSnapshot},
     protocol::ProtocolKind,
     traffic::{
-        GraphSnapshot, LanDevice, NetworkScope, TimeRange, TrafficDirection, TrafficTick,
-        UsageSummary,
+        GraphSnapshot, LanDevice, NetworkScope, QuotaStatus, TimeRange, TrafficDirection,
+        TrafficTick, UsageQuota, UsageSummary,
     },
 };
 
@@ -38,8 +38,11 @@ pub struct DaemonStatus {
     pub uptime_secs: u64,
     pub collector_active: bool,
     pub capture_mode: CaptureMode,
+    pub firewall_enabled: bool,
+    pub wfp_enforced: bool,
     pub firewall_mode: FirewallMode,
     pub incognito_enabled: bool,
+    pub alerts_snoozed: bool,
     pub connected_via_pipe: bool,
     pub db_path: String,
 }
@@ -74,13 +77,23 @@ pub enum IpcRequest {
     },
     ClearHistory,
     ListFirewallState,
+    SetFirewallEnabled {
+        enabled: bool,
+    },
+    SetFirewallMode {
+        mode: FirewallMode,
+    },
+    SwitchFirewallProfile {
+        profile_id: i64,
+    },
+    CreateFirewallProfile {
+        name: String,
+        mode: FirewallMode,
+    },
     SetAppFirewallRule {
         profile_id: i64,
         app_id: i64,
         action: FirewallAction,
-    },
-    SetFirewallMode {
-        mode: FirewallMode,
     },
     ListAlerts {
         limit: u32,
@@ -88,6 +101,14 @@ pub enum IpcRequest {
     },
     MarkAlertsRead {
         ids: Vec<i64>,
+    },
+    ClearAlerts,
+    SetAlertsSnoozed {
+        snoozed: bool,
+    },
+    GetQuotaStatus,
+    SaveQuota {
+        quota: UsageQuota,
     },
     ListLanDevices,
     SetIncognito {
@@ -105,12 +126,9 @@ pub enum IpcResponse {
         format: ExportFormat,
         content: String,
     },
-    FirewallState {
-        mode: FirewallMode,
-        profiles: Vec<FirewallProfile>,
-        rules: Vec<FirewallRule>,
-    },
+    FirewallState(FirewallSnapshot),
     Alerts(Vec<AlertEvent>),
+    Quota(QuotaStatus),
     LanDevices(Vec<LanDevice>),
     Ack,
     Error {

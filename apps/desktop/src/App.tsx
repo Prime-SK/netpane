@@ -24,6 +24,7 @@ import {
   AlertRecord,
   AppUsageRow,
   AskDecision,
+  checkVirusTotalApi,
   clearAlertsApi,
   clearHistoryApi,
   createFirewallProfileApi,
@@ -263,6 +264,13 @@ export function App() {
   const [minimizeToTray, setMinimizeToTray] = useState(false);
   const [quotaModalOpen, setQuotaModalOpen] = useState(false);
   const [paused, setPaused] = useState(false);
+  const [vtApiKey, setVtApiKey] = useState<string>(() => {
+    try {
+      return window.localStorage.getItem("netpane_vt_api_key") ?? "";
+    } catch {
+      return "";
+    }
+  });
 
   const [selectedAppId, setSelectedAppId] = useState<number | null>(null);
   const [selectedProtocol, setSelectedProtocol] = useState<string | null>(null);
@@ -1106,6 +1114,8 @@ export function App() {
                   ? `${activeHosts[0].label}${activeHosts.length > 1 ? ` +${activeHosts.length - 1} more` : ""}`
                   : "Waiting for traffic..."
               }
+              topHostCountry={activeHosts[0]?.country_code ?? null}
+              topHostIsLan={activeHosts[0]?.is_lan ?? false}
               isZoomed={isZoomed}
               onResetZoom={() => setScrubRange([0, 1])}
             />
@@ -1156,11 +1166,28 @@ export function App() {
             baseStartTs={inTauri && graphSnap ? graphSnap.range.start_ts : startTs}
             baseEndTs={inTauri && graphSnap ? graphSnap.range.end_ts : endTs}
             paused={paused}
+            vtApiKey={vtApiKey}
             onToggleEnabled={(en) => void handleFirewallToggleEnabled(en)}
             onModeChange={(m) => void handleFirewallModeChange(m)}
             onSwitchProfile={(id) => void handleSwitchProfile(id)}
             onCreateProfile={(name, mode) => void handleCreateProfile(name, mode)}
             onToggleAppRule={(appId, action) => void handleToggleAppRule(appId, action)}
+            onCheckVirusTotal={(appId) => checkVirusTotalApi(appId, vtApiKey)}
+            onOpenSettings={() => {
+              const entered = window.prompt(
+                "Enter your personal VirusTotal API key (saved locally, only used when you click Check):",
+                vtApiKey,
+              );
+              if (entered !== null) {
+                const clean = entered.trim();
+                setVtApiKey(clean);
+                try {
+                  window.localStorage.setItem("netpane_vt_api_key", clean);
+                } catch {
+                  // Ignore storage errors
+                }
+              }
+            }}
           />
         )}
 

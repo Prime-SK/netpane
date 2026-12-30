@@ -162,6 +162,17 @@ export interface PendingConnectionPrompt {
   created_at: string;
 }
 
+export interface VirusTotalReport {
+  sha256: string;
+  found: boolean;
+  malicious: number;
+  suspicious: number;
+  harmless: number;
+  undetected: number;
+  permalink: string;
+  message: string | null;
+}
+
 export interface AlertRecord {
   id: number;
   created_at: string;
@@ -337,6 +348,19 @@ export async function saveQuotaApi(quota: UsageQuota): Promise<void> {
 export async function setIncognitoApi(enabled: boolean): Promise<void> {
   if (!isTauriRuntime()) return;
   await tauriInvoke<void>("set_incognito", { enabled });
+}
+
+export async function setThreatGuardEnabledApi(enabled: boolean): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await tauriInvoke<void>("set_threat_guard_enabled", { enabled });
+}
+
+export async function checkVirusTotalApi(
+  appId: number,
+  apiKey: string,
+): Promise<VirusTotalReport | null> {
+  if (!isTauriRuntime()) return null;
+  return tauriInvoke<VirusTotalReport>("check_virustotal", { appId, apiKey });
 }
 
 export async function exportUsageApi(

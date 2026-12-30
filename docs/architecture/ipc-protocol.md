@@ -10,10 +10,12 @@
 
 | Request | Description |
 | :--- | :--- |
-| `Ping` | Health check returning daemon version, uptime, active collector mode, and incognito status |
-| `QueryGraph { range, filter }` | Returns bucketed `(timestamp, bytes_in, bytes_out)` series + top apps/hosts/protocols for the selected window |
-| `QueryUsage { range, scope, direction }` | Returns total incoming/outgoing, LAN vs. WAN totals, and ranked Apps, Hosts, and Traffic Type lists |
-| `ListFirewallApps { profile_id }` | Returns tracked apps with signature status, live activity flag, and allow/block state |
+| `Ping` | Health check returning daemon version, uptime, active collector mode, current network name, and incognito status |
+| `QueryGraph { range, filter, network_filter }` | Returns bucketed `(timestamp, bytes_in, bytes_out)` series + top apps/hosts/protocols for the selected window & optional network |
+| `QueryUsage { range, scope, direction, network_filter }` | Returns total incoming/outgoing, LAN vs. WAN totals, and ranked Apps, Hosts, and Traffic Type lists (optionally scoped to one network/group) |
+| `ListNetworks` | Lists detected Wi-Fi/Ethernet/Cellular networks with their custom group names, live flag, and total recorded bytes |
+| `SetNetworkGroup { network_id, group_name }` | Assigns or clears a logical group name (e.g., combining Home Wi-Fi + Home Ethernet into `"Home Network"`) |
+| `ListFirewallState` | Returns tracked apps with signature status, live activity flag, profiles, and allow/block state |
 | `SetAppFirewallRule { app_id, action, profile_id }` | Applies an allow/block rule via WFP and persists it in SQLite |
 | `SetFirewallMode { mode }` | Switches between `ClickToBlock`, `AskToConnect`, and `Lockdown` |
 | `ListAlerts { limit, unread_only }` | Returns chronological security and bandwidth alerts |

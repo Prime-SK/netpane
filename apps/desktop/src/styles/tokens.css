@@ -18,6 +18,8 @@
   --success: #22c55e;
   --scroll-thumb: rgba(255, 255, 255, 0.14);
   --scroll-thumb-hover: rgba(255, 255, 255, 0.28);
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
   color-scheme: dark;
 }
 
@@ -139,10 +141,15 @@ body,
   font-size: 12.5px;
   font-weight: 600;
   cursor: pointer;
+  transition: transform 140ms var(--ease-out), background-color 140ms ease;
 }
 
 .brand-btn:hover {
   background: var(--bg-hover);
+}
+
+.brand-btn:active {
+  transform: scale(0.97);
 }
 
 .brand-menu {
@@ -156,6 +163,17 @@ body,
   padding: 6px;
   box-shadow: 0 14px 32px rgba(0, 0, 0, 0.42);
   z-index: 60;
+  transform-origin: top left;
+  opacity: 1;
+  transform: scale(1) translateY(0);
+  transition: opacity 160ms var(--ease-out), transform 160ms var(--ease-out);
+}
+
+@starting-style {
+  .brand-menu {
+    opacity: 0;
+    transform: scale(0.95) translateY(-4px);
+  }
 }
 
 .brand-menu button {
@@ -318,11 +336,16 @@ body,
   font-size: 12px;
   cursor: pointer;
   white-space: nowrap;
+  transition: transform 140ms var(--ease-out), background-color 140ms ease, color 140ms ease;
 }
 
 .pill-btn:hover {
   color: var(--text-primary);
   background: var(--bg-hover);
+}
+
+.pill-btn:active {
+  transform: scale(0.97);
 }
 
 .pill-btn.active {
@@ -580,12 +603,24 @@ body,
   background: #9ca3af;
   cursor: ew-resize;
   padding: 0;
-  transition: background 100ms ease, transform 100ms ease;
+  touch-action: none;
+  transition: background-color 140ms ease, transform 140ms var(--ease-out);
 }
 
-.scrubber-thumb:hover {
-  background: #e5e7eb;
-  transform: translate(-50%, -50%) scale(1.12);
+@media (hover: hover) and (pointer: fine) {
+  .scrubber-thumb:hover {
+    background: #e5e7eb;
+    transform: translate(-50%, -50%) scale(1.14);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .brand-menu,
+  .brand-btn,
+  .pill-btn,
+  .scrubber-thumb {
+    transition-duration: 0.01ms;
+  }
 }
 
 /* Usage View */
